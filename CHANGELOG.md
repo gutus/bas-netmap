@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.2.0 — 2026-12-25 (Mac-trial evaluations)
+
+- Removed simulator function, sample data and development jargon from
+  the shipped app; blank session/area/engineer, health "—" until real
+  evidence. Test responders compile only under `cfg(test)`.
+- Topology: auto-detected Star/Ring/Bus/Tree with confidence and
+  rationale, unsupported indicators inactive, freely draggable
+  balloons persisted in session/PDF, reserved zone titles.
+- Producer from MAC on balloon/detail via bundled offline IEEE MA-L
+  OUI database (40,787 prefixes, retrieved 2026-12-25 from
+  standards-oui.ieee.org); randomized MAC stated plainly; model never
+  guessed from MAC.
+- Contextual device actions; Read live values starts empty.
+- Troubleshooter tools replace generic IP tools: duplicate IP, rogue
+  DHCP, free-IP finder (subnet calculator inside), BACnet discovery,
+  Modbus unit scan, gateway/DNS test, SNMP/LLDP with empty community.
+- Expected-protocols selection (default none) drives advisor/health;
+  no BACnet/Modbus advice without expectation or evidence. ARP alive
+  is an observation, not an error; filters only for protocols present;
+  advisor grouped by root cause with ranked causes and dismiss reason.
+- PDF: notes + photo evidence above sign pad; signature captures only
+  on pointer-down drag (hover draws nothing); completeness lists
+  missing items only; blank identity warned, never sample-filled.
+
 ## v0.1.0 — 2026-12-25 (first packaged release)
 
 BAS NetMap desktop app for BAS engineers: scan the connected IP network

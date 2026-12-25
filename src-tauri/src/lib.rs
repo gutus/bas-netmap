@@ -1,13 +1,6 @@
-//! BAS NetMap Rust backend.
-//!
-//! Slice 2: real IP network discovery (any laptop interface), Safe Apply
-//! platform layer, loopback simulator responders. Slice 3: serial port
-//! enumeration, listen-only capture + active-read polling, Modbus RTU /
-//! BACnet MS/TP / raw frame decoders, virtual serial bus simulator,
-//! pcapng export. Slice 4: health/advisor engine, watch alerts, read
-//! live values, IP tools, SNMP/LLDP. Slice 5: PDF/session store.
-//! Slice 6: packaging, capture-driver detect/guide, pcap import. Simulator data is always labelled; nothing
-//! here claims real-device verification.
+//! BAS NetMap Rust backend: professional read-only troubleshooter.
+//! Test responders compile only under cfg(test); no simulator or
+//! sample data is reachable from the shipped application.
 
 pub mod modules;
 
@@ -21,7 +14,6 @@ use modules::serial::{
     build_pcapng, list_serial_ports, start_capture, CaptureConfig, CaptureHandle, CaptureStats,
     SerialPortInfo,
 };
-use modules::simulator::{Simulator, SimulatorInfo};
 use serde::Serialize;
 use std::net::Ipv4Addr;
 use std::sync::Mutex;
@@ -32,7 +24,6 @@ use tauri::{AppHandle, Emitter, State};
 pub struct AppInfo {
     pub name: String,
     pub version: String,
-    pub mode: String,
 }
 
 #[tauri::command]
@@ -40,26 +31,10 @@ fn app_info() -> AppInfo {
     AppInfo {
         name: "BAS NetMap".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        mode: "Slice 6 · packaging + capture driver".to_string(),
-    }
-}
-
-#[derive(Serialize)]
-pub struct SimulatorStatus {
-    pub enabled: bool,
-    pub label: String,
-}
-
-#[tauri::command]
-fn simulator_status() -> SimulatorStatus {
-    SimulatorStatus {
-        enabled: true,
-        label: "SIMULATOR / SAMPLE DATA — not a real site".to_string(),
     }
 }
 
 pub struct AppState {
-    simulator: Mutex<Option<Simulator>>,
     snapshot: Mutex<Option<ConnectionSettings>>,
     capture: Mutex<Option<CaptureHandle>>,
 }
@@ -115,29 +90,6 @@ fn open_web_ui(url: String) -> Result<String, String> {
     };
     result.map_err(|e| format!("Could not open browser: {e}"))?;
     Ok(format!("Opened {url} in the default browser"))
-}
-
-#[tauri::command]
-fn simulator_start(state: State<AppState>) -> Result<SimulatorInfo, String> {
-    let mut guard = state.simulator.lock().map_err(|e| e.to_string())?;
-    if let Some(sim) = guard.as_ref() {
-        return Ok(sim.info());
-    }
-    let sim = Simulator::start().map_err(|e| format!("Simulator failed to start: {e}"))?;
-    let info = sim.info();
-    *guard = Some(sim);
-    Ok(info)
-}
-
-#[tauri::command]
-fn simulator_stop(state: State<AppState>) -> Result<String, String> {
-    let mut guard = state.simulator.lock().map_err(|e| e.to_string())?;
-    if let Some(sim) = guard.take() {
-        sim.stop();
-        Ok("Simulator stopped".into())
-    } else {
-        Ok("Simulator was not running".into())
-    }
 }
 
 /// Dry-run Safe Apply plan. Stores the snapshot for later restore; changes
@@ -261,7 +213,7 @@ fn export_pcapng(state: State<AppState>, filename: String) -> Result<String, Str
     ))
 }
 
-// ------------------------------------------------------------ Slice 4
+// ------------------------------------------------------------ health / tools
 
 #[tauri::command]
 fn analyze_evidence(evidence: modules::health::Evidence) -> modules::advisor::Analysis {
@@ -321,20 +273,20 @@ struct IpToolsResult {
 fn ip_tools(request: IpToolsRequest) -> Result<IpToolsResult, String> {
     Ok(IpToolsResult {
         duplicates: modules::tools::find_duplicates(&request.entries),
-        free_ips: modules::tools::suggest_free_ips(
+        free_ips: modules::tools::verify_free_ips(&modules::tools::suggest_free_ips(
             &request.cidr,
             &request.used,
             &request.reserved,
-            5,
-        )?,
-        note: "Free-IP suggestions only — ping/ARP-verify before assigning any address.".into(),
+            8,
+        )?),
+        note: "Candidates verified silent by ARP + ping. Check reservations before assigning.".into(),
     })
 }
 
 #[tauri::command]
-async fn dhcp_check(simulator: bool) -> Result<modules::tools::DhcpResult, String> {
+async fn dhcp_check() -> Result<modules::tools::DhcpResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        modules::tools::dhcp_check(simulator, Duration::from_secs(3))
+        modules::tools::dhcp_check(Duration::from_secs(3))
     })
     .await
     .map_err(|e| e.to_string())
@@ -345,17 +297,70 @@ async fn snmp_probe(
     ip: String,
     port: u16,
     community: String,
-    simulator: bool,
 ) -> Result<modules::tools::SnmpResult, String> {
+    if community.trim().is_empty() {
+        return Err("Enter the SNMP read community first".into());
+    }
     let addr: Ipv4Addr = ip.parse().map_err(|_| format!("Invalid switch IP: {ip}"))?;
     tauri::async_runtime::spawn_blocking(move || {
-        modules::tools::snmp_probe(addr, port, &community, simulator)
+        modules::tools::snmp_probe(addr, port, &community)
     })
     .await
     .map_err(|e| e.to_string())
 }
 
-// ------------------------------------------------------------ Slice 5
+#[tauri::command]
+fn topology_detect(
+    evidence: modules::topology::TopologyEvidence,
+) -> modules::topology::TopologyDetection {
+    modules::topology::detect(&evidence)
+}
+
+#[tauri::command]
+async fn gateway_dns_test(
+    gateway: Option<String>,
+    dns_name: String,
+) -> Result<modules::tools::GatewayDnsResult, String> {
+    let gw = match gateway {
+        Some(g) if !g.trim().is_empty() => Some(
+            g.trim().parse::<Ipv4Addr>().map_err(|_| format!("Invalid gateway IP: {g}"))?,
+        ),
+        _ => None,
+    };
+    tauri::async_runtime::spawn_blocking(move || modules::tools::gateway_dns_test(gw, &dns_name))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn bacnet_discovery(
+    broadcast: Option<String>,
+    targets: Vec<String>,
+    port: u16,
+) -> Result<modules::tools::BacnetDiscoveryResult, String> {
+    let bcast = broadcast.and_then(|b| b.parse::<Ipv4Addr>().ok());
+    let targets: Vec<Ipv4Addr> = targets.iter().filter_map(|t| t.parse().ok()).collect();
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::tools::bacnet_discovery(bcast, &targets, port)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn modbus_unit_scan(
+    ip: String,
+    port: u16,
+    from: u8,
+    to: u8,
+) -> Result<modules::tools::ModbusUnitResult, String> {
+    let addr: Ipv4Addr = ip.parse().map_err(|_| format!("Invalid IP: {ip}"))?;
+    tauri::async_runtime::spawn_blocking(move || modules::tools::modbus_unit_scan(addr, port, from, to))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// ------------------------------------------------------------ evidence / sessions
 
 #[tauri::command]
 fn session_save(data: modules::evidence::SessionData) -> Result<String, String> {
@@ -419,7 +424,7 @@ async fn evidence_export(
     .map_err(|e| e.to_string())?
 }
 
-// ------------------------------------------------------------ Slice 6
+// ------------------------------------------------------------ capture driver
 
 /// Optional capture-driver detection (Npcap / libpcap): detect + guide
 /// install only. Free Npcap is never bundled (license).
@@ -452,19 +457,15 @@ async fn import_capture(
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
-            simulator: Mutex::new(None),
             snapshot: Mutex::new(None),
             capture: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
-            simulator_status,
             list_network_interfaces,
             scan_network,
             ping_device,
             open_web_ui,
-            simulator_start,
-            simulator_stop,
             safe_apply_plan,
             safe_apply_execute,
             safe_restore,
@@ -480,6 +481,10 @@ pub fn run() {
             ip_tools,
             dhcp_check,
             snmp_probe,
+            topology_detect,
+            gateway_dns_test,
+            bacnet_discovery,
+            modbus_unit_scan,
             session_save,
             session_autosave,
             session_list,

@@ -1,4 +1,4 @@
-//! Slice 4 IP tools + switch SNMP/LLDP (read-only): subnet calculator,
+//! Troubleshooter tools + switch SNMP/LLDP (read-only): subnet calculator,
 //! duplicate-IP finder, free-IP suggestion, rogue-DHCP detection best
 //! effort, SNMP v2c Get/GetNext (sysName/sysDescr/ifTable/LLDP-MIB).
 //! Honest limits: DHCP replies normally go to UDP 68 (may need admin);
@@ -162,7 +162,6 @@ pub struct DhcpResult {
     pub offers: Vec<DhcpOffer>,
     pub rogue_suspected: bool,
     pub note: String,
-    pub simulator: bool,
 }
 
 pub fn encode_dhcp_discover(xid: u32, mac: [u8; 6]) -> Vec<u8> {
@@ -222,6 +221,7 @@ pub fn parse_dhcp_offer(pkt: &[u8]) -> Option<DhcpOffer> {
     Some(DhcpOffer { server_ip: server, offered_ip: offered, router, dns, lease_s: lease })
 }
 
+#[cfg(test)]
 pub fn encode_dhcp_offer(xid: u32, server: Ipv4Addr, offered: Ipv4Addr) -> Vec<u8> {
     let mut p = vec![0u8; 240];
     p[0] = 2;
@@ -242,21 +242,7 @@ pub fn encode_dhcp_offer(xid: u32, server: Ipv4Addr, offered: Ipv4Addr) -> Vec<u
 
 /// Best-effort rogue DHCP check: broadcast DISCOVER, collect OFFERs.
 /// More than one distinct server = suspected rogue (or HA pair — verify).
-pub fn dhcp_check(simulator: bool, collect: Duration) -> DhcpResult {
-    if simulator {
-        let offer = parse_dhcp_offer(&encode_dhcp_offer(
-            0x4E4D0001,
-            Ipv4Addr::new(192, 168, 1, 1),
-            Ipv4Addr::new(192, 168, 1, 120),
-        ))
-        .unwrap();
-        return DhcpResult {
-            offers: vec![offer],
-            rogue_suspected: false,
-            note: "SIMULATOR fixture offer parsed — one DHCP server, no rogue suspected. Real check broadcasts DHCPDISCOVER.".into(),
-            simulator: true,
-        };
-    }
+pub fn dhcp_check(collect: Duration) -> DhcpResult {
     let xid = 0x4E4D0001u32;
     // Prefer binding UDP 68 (standard client port; may need admin), else ephemeral.
     let (socket, bound68) = match UdpSocket::bind("0.0.0.0:68") {
@@ -268,8 +254,7 @@ pub fn dhcp_check(simulator: bool, collect: Duration) -> DhcpResult {
                     offers: vec![],
                     rogue_suspected: false,
                     note: format!("Could not open UDP socket: {e}"),
-                    simulator: false,
-                }
+                                    }
             }
         },
     };
@@ -311,8 +296,7 @@ pub fn dhcp_check(simulator: bool, collect: Duration) -> DhcpResult {
             "One DHCP server answered — no rogue suspected.".into()
         },
         offers,
-        simulator: false,
-    }
+            }
 }
 
 // ------------------------------------------------------------ SNMP / LLDP
@@ -332,7 +316,6 @@ pub struct SnmpResult {
     pub lldp_neighbors: Vec<String>,
     pub confirmed_links: Vec<String>,
     pub note: String,
-    pub simulator: bool,
 }
 
 fn ber_len(out: &mut Vec<u8>, len: usize) {
@@ -503,6 +486,7 @@ pub fn parse_snmp_response(pkt: &[u8]) -> Option<Vec<SnmpVar>> {
 }
 
 /// Build a GetResponse (simulator + fixture tests).
+#[cfg(test)]
 pub fn encode_snmp_response(community: &str, request_id: i32, vars: &[(&str, &str)]) -> Vec<u8> {
     let mut varbinds = Vec::new();
     for (oid, value) in vars {
@@ -571,7 +555,7 @@ fn snmp_walk(
     out
 }
 
-pub fn snmp_probe(ip: Ipv4Addr, port: u16, community: &str, simulator: bool) -> SnmpResult {
+pub fn snmp_probe(ip: Ipv4Addr, port: u16, community: &str) -> SnmpResult {
     let timeout = Duration::from_millis(1200);
     let socket = match UdpSocket::bind("0.0.0.0:0") {
         Ok(s) => s,
@@ -584,7 +568,6 @@ pub fn snmp_probe(ip: Ipv4Addr, port: u16, community: &str, simulator: bool) -> 
                 lldp_neighbors: vec![],
                 confirmed_links: vec![],
                 note: format!("UDP socket failed: {e}"),
-                simulator,
             }
         }
     };
@@ -606,7 +589,6 @@ pub fn snmp_probe(ip: Ipv4Addr, port: u16, community: &str, simulator: bool) -> 
             lldp_neighbors: vec![],
             confirmed_links: vec![],
             note: "No SNMP response — check switch IP, UDP 161, read community, and SNMP enabled. Links stay inferred.".into(),
-            simulator,
         };
     };
     let get = |oid: &str| base.iter().find(|v| v.oid == oid).map(|v| v.value.clone());
@@ -631,8 +613,92 @@ pub fn snmp_probe(ip: Ipv4Addr, port: u16, community: &str, simulator: bool) -> 
         } else {
             "LLDP neighbors found — those links upgrade to SNMP-confirmed (solid) in topology.".into()
         },
-        simulator,
     }
+}
+
+
+// ------------------------------------------------------------ gateway / DNS
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GatewayDnsResult {
+    pub gateway: Option<String>,
+    pub gateway_ms: Option<f64>,
+    pub gateway_ok: Option<bool>,
+    pub dns_name: String,
+    pub dns_resolved: Vec<String>,
+    pub dns_ok: bool,
+    pub verdict: String,
+}
+
+pub fn gateway_dns_test(gateway: Option<Ipv4Addr>, dns_name: &str) -> GatewayDnsResult {
+    let gateway_ms = gateway.and_then(|g| super::netutil::ping_once(g, Duration::from_millis(1000)));
+    let gateway_ok = gateway.map(|_| gateway_ms.is_some());
+    let name = if dns_name.trim().is_empty() { "localhost" } else { dns_name.trim() };
+    let resolved: Vec<String> = std::net::ToSocketAddrs::to_socket_addrs(&(name, 80u16))
+        .map(|it| it.map(|a| a.ip().to_string()).collect())
+        .unwrap_or_default();
+    let dns_ok = !resolved.is_empty();
+    let verdict = match (gateway_ok, dns_ok) {
+        (Some(true), true) => "Gateway answers and name resolution works.".into(),
+        (Some(true), false) => "Gateway answers; DNS is the broken step — check DNS server addresses.".into(),
+        (Some(false), _) => "Gateway does not answer — check laptop IP/subnet, cable/AP, switch port first.".into(),
+        (None, true) => "No gateway configured; name resolution works.".into(),
+        (None, false) => "No gateway configured and name resolution fails — check IP settings.".into(),
+    };
+    GatewayDnsResult { gateway: gateway.map(|g| g.to_string()), gateway_ms, gateway_ok, dns_name: name.into(), dns_resolved: resolved, dns_ok, verdict }
+}
+
+// ------------------------------------------------------------ BACnet / Modbus tools
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BacnetDiscoveryResult {
+    pub devices: Vec<super::bacnet::BacnetDevice>,
+    pub note: String,
+}
+
+pub fn bacnet_discovery(broadcast: Option<Ipv4Addr>, targets: &[Ipv4Addr], port: u16) -> BacnetDiscoveryResult {
+    let devices = super::bacnet::who_is_collect(broadcast, targets, port, Duration::from_millis(1500));
+    let note = if devices.is_empty() {
+        "No I-Am replies. If BACnet is expected: check UDP port, BBMD/foreign-device, firewall, Wi-Fi/VPN broadcast blocking.".into()
+    } else {
+        format!("{} BACnet device(s) answered Who-Is.", devices.len())
+    };
+    BacnetDiscoveryResult { devices, note }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModbusUnitResult {
+    pub ip: String,
+    pub units: Vec<super::modbus::ModbusDevice>,
+    pub note: String,
+}
+
+pub fn modbus_unit_scan(ip: Ipv4Addr, port: u16, from: u8, to: u8) -> ModbusUnitResult {
+    let (from, to) = if from <= to { (from, to) } else { (to, from) };
+    let mut units = Vec::new();
+    for unit in from..=to {
+        if let Some(d) = super::modbus::identify_unit(ip, port, unit, Duration::from_millis(350)) {
+            units.push(d);
+        }
+        if units.len() >= 32 { break; }
+    }
+    let note = if units.is_empty() {
+        format!("No Modbus unit answered on {ip}:{port} in range {from}–{to} (read-only MEI/FC03 probe).")
+    } else {
+        format!("{} unit(s) answered on {ip}:{port}.", units.len())
+    };
+    ModbusUnitResult { ip: ip.to_string(), units, note }
+}
+
+/// Verify free-IP candidates: ARP table + ping. A candidate is only
+/// suggested when neither answers; reservation check remains manual.
+pub fn verify_free_ips(candidates: &[String]) -> Vec<String> {
+    let arp = super::netutil::read_arp_table();
+    candidates.iter().filter(|c| {
+        let Ok(ip) = c.parse::<Ipv4Addr>() else { return false };
+        !arp.iter().any(|(a, _)| *a == ip)
+            && super::netutil::ping_once(ip, Duration::from_millis(400)).is_none()
+    }).cloned().collect()
 }
 
 #[cfg(test)]

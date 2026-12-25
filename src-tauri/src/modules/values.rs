@@ -1,4 +1,4 @@
-//! Slice 4 read live values (strictly read-only): BACnet ReadProperty
+//! Read live values (strictly read-only): BACnet ReadProperty
 //! present-value/units/object-name, Modbus TCP register polling with
 //! scaling/units, Modbus RTU active-read poll. No writes anywhere.
 
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LiveValueRequest {
-    pub kind: String, // bacnet | modbus-tcp | modbus-rtu | simulator
+    pub kind: String, // bacnet | modbus-tcp | modbus-rtu
     pub ip: Option<String>,
     pub port: u16,
     pub bacnet_object_type: u32,
@@ -35,7 +35,6 @@ pub struct LiveValue {
     pub unit: String,
     pub status: String,
     pub raw: String,
-    pub simulator: bool,
 }
 
 pub fn read_live_value(req: &LiveValueRequest) -> Result<LiveValue, String> {
@@ -87,7 +86,6 @@ pub fn read_live_value(req: &LiveValueRequest) -> Result<LiveValue, String> {
                 unit: units,
                 status: "OK · BACnet ReadProperty present-value (read-only)".into(),
                 raw: format!("object {}:{} present-value", req.bacnet_object_type, req.bacnet_instance),
-                simulator: false,
             })
         }
         "modbus-tcp" => {
@@ -118,14 +116,10 @@ pub fn read_live_value(req: &LiveValueRequest) -> Result<LiveValue, String> {
                     req.modbus_function, req.modbus_unit, req.modbus_address
                 ),
                 raw: format!("registers {regs:?} · {} ×{} +{}", req.data_type, req.scale, req.offset),
-                simulator: false,
             })
         }
         "modbus-rtu" => {
             let port = req.serial_port.as_deref().ok_or("Serial port required")?;
-            if port == "simulator" {
-                return Ok(simulator_value(req));
-            }
             let regs = super::serial::modbus_rtu_read(
                 port,
                 req.baud,
@@ -148,29 +142,9 @@ pub fn read_live_value(req: &LiveValueRequest) -> Result<LiveValue, String> {
                     req.modbus_function, req.modbus_unit
                 ),
                 raw: format!("registers {regs:?} · {} ×{} +{}", req.data_type, req.scale, req.offset),
-                simulator: false,
             })
         }
-        "simulator" => Ok(simulator_value(req)),
         other => Err(format!("Unknown live-value kind: {other}")),
-    }
-}
-
-fn simulator_value(req: &LiveValueRequest) -> LiveValue {
-    // Deterministic-ish sample from the virtual bus values (labelled SIM).
-    let (value, unit) = if req.label.to_lowercase().contains("temp") || req.kind == "bacnet" {
-        (12.8, "°C")
-    } else {
-        (230.4, "V")
-    };
-    LiveValue {
-        label: format!("{} (SIMULATOR)", req.label),
-        value: format!("{value:.1}"),
-        numeric: Some(value),
-        unit: if req.unit.is_empty() { unit.into() } else { req.unit.clone() },
-        status: "SIMULATOR sample value — not a real device".into(),
-        raw: "simulator responder".into(),
-        simulator: true,
     }
 }
 
@@ -201,10 +175,8 @@ mod tests {
     }
 
     #[test]
-    fn simulator_value_labelled() {
-        let v = read_live_value(&req("simulator")).unwrap();
-        assert!(v.simulator);
-        assert!(v.label.contains("SIMULATOR"));
+    fn unknown_kind_rejected() {
+        assert!(read_live_value(&req("unknown")).is_err());
     }
 
     #[test]

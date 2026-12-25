@@ -1,4 +1,4 @@
-//! Slice 6: optional passive-capture driver detection + capture import.
+//! optional passive-capture driver detection + capture import.
 //!
 //! Detection only (no dlopen, no unsafe): Npcap on Windows (install
 //! paths + registry probe), libpcap on macOS/Linux (well-known library

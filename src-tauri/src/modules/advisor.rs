@@ -14,6 +14,7 @@ pub struct AdvisorItem {
     pub id: String,
     pub priority: String, // CRITICAL | HIGH | MEDIUM | LOW
     pub title: String,
+    pub causes: Vec<String>,
     pub checks: Vec<String>,
     pub evidence: String,
     pub evidence_ref: String,
@@ -71,8 +72,8 @@ fn item_for(d: &Deduction) -> AdvisorItem {
                 "Check the register is readable (not write-only)",
                 "Retest the read",
             ], "frame", "ip-device")
-        } else if d.id.starts_with("unknown-") {
-            ("HIGH", format!("Identify {}", d.label), vec![
+        } else if d.id == "unknown-devices" {
+            ("MEDIUM", d.label.clone(), vec![
                 "Trace the switch port (SNMP/LLDP or cable trace)",
                 "Check for IP conflict with a known device",
                 "Disconnect test in a safe window and watch what stops",
@@ -132,10 +133,46 @@ fn item_for(d: &Deduction) -> AdvisorItem {
                 "Note as firewall policy, not a fault",
                 "Allow ICMP for troubleshooting if policy permits",
             ], "device", "ip-device")
+        } else if d.id == "rogue-dhcp" {
+            ("CRITICAL", "Remove the rogue DHCP server".into(), vec![
+                "Identify each answering server by IP/MAC/producer",
+                "Disconnect or disable DHCP on the unauthorized server",
+                "Renew a client lease and confirm only the correct server answers",
+                "Retest",
+            ], "system", "scan")
+        } else if d.id == "gateway-unreachable" || d.id == "dns-failure" {
+            ("HIGH", format!("Fix {}", d.label), vec![
+                "Check laptop IP/subnet/gateway against the network schedule",
+                "Ping the gateway; check cable/AP and switch port",
+                "Verify DNS server addresses; test resolution again",
+                "Retest",
+            ], "system", "scan")
+        } else if d.id == "stale-devices" {
+            ("MEDIUM", d.label.clone(), vec![
+                "Confirm whether each device was removed or is powered off",
+                "Check switch port / cable / PoE for devices that should be present",
+                "Update the inventory or restore the device, then rescan",
+            ], "device", "scan")
         } else {
             ("MEDIUM", d.label.clone(), vec!["Inspect the evidence frame/device", "Fix, then retest"], "system", "none")
         };
+    let causes: Vec<String> = if d.id.starts_with("duplicate-ip") {
+        vec!["Two devices configured with the same static IP".into(), "DHCP pool overlapping static assignments".into()]
+    } else if d.id.starts_with("silent-") {
+        vec!["Device powered off".into(), "Wrong slave ID / baud / parity".into(), "A/B polarity reversed or cable fault".into()]
+    } else if d.id == "crc-errors" || d.id == "framing-errors" {
+        vec!["Termination/stub/shield problem".into(), "Baud or parity mismatch".into(), "EMI from VFD power cables".into()]
+    } else if d.id == "unknown-devices" {
+        vec!["Undocumented equipment".into(), "Consumer device on the BAS network".into(), "IP conflict with a known device".into()]
+    } else if d.id == "rogue-dhcp" {
+        vec!["Unauthorized DHCP server".into(), "Router/AP plugged in with DHCP enabled".into()]
+    } else if d.id == "bacnet-no-response" {
+        vec!["Broadcast blocked by AP/VPN/firewall".into(), "Wrong UDP port or BBMD setup".into(), "Controllers powered off or on another subnet".into()]
+    } else {
+        vec!["See evidence; verify in the order listed".into()]
+    };
     AdvisorItem {
+        causes,
         id: d.id.clone(),
         priority: priority.into(),
         title,
@@ -168,10 +205,6 @@ pub struct RetestRequest {
     pub items: Vec<RetestItem>,
     pub bacnet_port: u16,
     pub modbus_port: u16,
-    pub simulator: bool,
-    /// Simulator faults still active (empty = fixed in simulator).
-    #[serde(default)]
-    pub simulator_faults: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -189,42 +222,14 @@ pub struct RetestResult {
 }
 
 /// Re-poll only the ticked (fixed) items. IP: ping + TCP/BACnet/Modbus
-/// probe of that device. Serial simulator: virtual bus cycle without the
-/// fault. Real serial: caller runs a listen window / active-read capture
-/// and re-analyzes; here serial-device items without simulator return
-/// "needs capture window" unresolved so health is never faked.
+/// probe of that device. Serial items require a fresh capture window
+/// and re-analysis so health is never faked.
 pub fn retest(req: &RetestRequest) -> Vec<RetestResult> {
     req.items
         .iter()
         .map(|item| {
-            let fault_active = |key: &str| req.simulator_faults.iter().any(|f| f == key);
             match item.retest_kind.as_str() {
                 "ip-device" => {
-                    if item.id.starts_with("unknown-") {
-                        // Resolved when the device now identifies itself.
-                        if req.simulator {
-                            return RetestResult {
-                                id: item.id.clone(),
-                                resolved: !fault_active("unknown"),
-                                detail: if fault_active("unknown") {
-                                    "Simulator: unknown device still unidentified".into()
-                                } else {
-                                    "Simulator: device identified / removed".into()
-                                },
-                            };
-                        }
-                    }
-                    if item.id.contains("exception") && req.simulator {
-                        return RetestResult {
-                            id: item.id.clone(),
-                            resolved: !fault_active("vfdException"),
-                            detail: if fault_active("vfdException") {
-                                "Simulator: exception still returned".into()
-                            } else {
-                                "Simulator: register read OK".into()
-                            },
-                        };
-                    }
                     let ip_str = item
                         .retest_target
                         .trim_start_matches("ip-unknown-")
@@ -275,33 +280,11 @@ pub fn retest(req: &RetestRequest) -> Vec<RetestResult> {
                         },
                     }
                 }
-                "serial-device" | "capture" => {
-                    if req.simulator {
-                        let key = if item.id.starts_with("silent-") {
-                            "silentSlave"
-                        } else if item.id == "crc-errors" {
-                            "crc"
-                        } else {
-                            ""
-                        };
-                        let resolved = key.is_empty() || !fault_active(key);
-                        RetestResult {
-                            id: item.id.clone(),
-                            resolved,
-                            detail: if resolved {
-                                "Simulator virtual bus: fault cleared, device responding".into()
-                            } else {
-                                "Simulator virtual bus: fault still active".into()
-                            },
-                        }
-                    } else {
-                        RetestResult {
-                            id: item.id.clone(),
-                            resolved: false,
-                            detail: "Run a fresh listen-only capture window (or active-read poll) and re-analyze — serial health updates from new evidence, never assumed.".into(),
-                        }
-                    }
-                }
+                "serial-device" | "capture" => RetestResult {
+                    id: item.id.clone(),
+                    resolved: false,
+                    detail: "Run a fresh listen-only capture window (or active-read poll) and re-analyze — serial health updates from new evidence, never assumed.".into(),
+                },
                 "scan" => RetestResult {
                     id: item.id.clone(),
                     resolved: false,
@@ -438,17 +421,9 @@ mod tests {
     }
 
     #[test]
-    fn retest_simulator_resolved_when_fault_cleared() {
-        let req = RetestRequest {
-            items: vec![RetestItem { id: "silent-rtu-9".into(), retest_kind: "serial-device".into(), retest_target: "rtu-timeout-9".into() }],
-            bacnet_port: 47808,
-            modbus_port: 502,
-            simulator: true,
-            simulator_faults: vec![],
-        };
-        assert!(retest(&req)[0].resolved);
-        let req2 = RetestRequest { simulator_faults: vec!["silentSlave".into()], ..req };
-        assert!(!retest(&req2)[0].resolved);
+    fn retest_serial_needs_capture_window() {
+        let req = RetestRequest { items: vec![RetestItem { id: "silent-rtu-9".into(), retest_kind: "serial-device".into(), retest_target: "rtu-9".into() }], bacnet_port: 47808, modbus_port: 502 };
+        assert!(!retest(&req)[0].resolved);
     }
 
     #[test]

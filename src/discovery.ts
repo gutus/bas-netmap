@@ -1,4 +1,4 @@
-// Slice 2 discovery types mirroring the Rust backend (serde JSON).
+// Discovery types mirroring the Rust backend.
 
 export interface WifiInfo {
   ssid: string | null;
@@ -47,7 +47,7 @@ export interface ModbusDevice {
   product_name: string | null;
   model_name: string | null;
   user_application_name: string | null;
-  sample_registers: number[];
+  registers: number[];
   exception: string | null;
 }
 
@@ -70,7 +70,6 @@ export interface DiscoveredDevice {
 }
 
 export interface ScanResult {
-  simulator: boolean;
   interface_name: string;
   scan_range: string;
   scanned_hosts: number;
@@ -84,16 +83,6 @@ export interface ScanResult {
   timeline: string[];
   avg_latency_ms: number | null;
   confidence: string;
-}
-
-export interface SimulatorInfo {
-  running: boolean;
-  label: string;
-  bacnet_port: number | null;
-  modbus_port: number | null;
-  bacnet_instance: number;
-  snmp_port: number | null;
-  scan_range: string;
 }
 
 export interface SafeApplyPlan {
@@ -136,7 +125,7 @@ export function deviceDetail(d: DiscoveredDevice): string {
   if (d.modbus) {
     const m = d.modbus;
     parts.push(
-      `Modbus TCP unit ${m.unit_id}${m.vendor_name ? ` · ${m.vendor_name}` : ""}${m.product_code ? ` · ${m.product_code}` : ""}${m.revision ? ` · rev ${m.revision}` : ""}${m.sample_registers.length ? ` · 40001..=${m.sample_registers.join(",")}` : ""}${m.exception ? ` · ${m.exception}` : ""}`,
+      `Modbus TCP unit ${m.unit_id}${m.vendor_name ? ` · ${m.vendor_name}` : ""}${m.product_code ? ` · ${m.product_code}` : ""}${m.revision ? ` · rev ${m.revision}` : ""}${m.registers.length ? ` · registers ${m.registers.join(",")}` : ""}${m.exception ? ` · ${m.exception}` : ""}`,
     );
   }
   if (d.flags.length) parts.push(`flags: ${d.flags.join(", ")}`);

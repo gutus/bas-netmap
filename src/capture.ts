@@ -1,4 +1,4 @@
-// Slice 6 capture-driver types mirroring the Rust backend (serde JSON).
+// capture-driver types mirroring the Rust backend (serde JSON).
 
 import type { FrameRecord } from "./serial";
 

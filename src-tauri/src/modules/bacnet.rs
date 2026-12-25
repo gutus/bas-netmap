@@ -1,4 +1,4 @@
-//! BACnet/IP minimal read-only client (Slice 2): Who-Is broadcast, I-Am
+//! BACnet/IP minimal read-only client (): Who-Is broadcast, I-Am
 //! parse, ReadProperty for device object-name / model-name /
 //! firmware-revision / vendor-name. No writes, ever.
 
@@ -166,7 +166,7 @@ pub fn encode_read_property(instance: u32, property_id: u32, invoke_id: u8) -> V
     encode_read_property_object(8, instance, property_id, invoke_id)
 }
 
-/// ReadProperty for any object (Slice 4 live values, read-only).
+/// ReadProperty for any object ( live values, read-only).
 /// Object types: analog-input 0, analog-output 1, analog-value 2,
 /// binary-input 3, binary-output 4, binary-value 5, device 8,
 /// multi-state-input 13, multi-state-value 19. Property present-value 85,
@@ -419,7 +419,8 @@ pub fn who_is_collect(
     devices
 }
 
-/// Build an I-Am packet (simulator + tests).
+/// Build an I-Am packet (tests).
+#[cfg(test)]
 pub fn encode_i_am(instance: u32, max_apdu: u16, segmentation: u8, vendor_id: u16) -> Vec<u8> {
     let oid: u32 = (8 << 22) | (instance & 0x3F_FFFF);
     let mut apdu = vec![0x10, 0x00, 0xC4];
@@ -439,7 +440,8 @@ pub fn encode_i_am(instance: u32, max_apdu: u16, segmentation: u8, vendor_id: u1
     packet
 }
 
-/// Build a ComplexACK ReadProperty character-string response (simulator).
+/// Build a ComplexACK ReadProperty character-string response (tests).
+#[cfg(test)]
 pub fn encode_read_property_string_response(
     instance: u32,
     property_id: u32,
@@ -474,7 +476,7 @@ pub fn encode_read_property_string_response(
     packet
 }
 
-/// Parsed BACnet application value (Slice 4 live values).
+/// Parsed BACnet application value ( live values).
 #[derive(Debug, Clone, PartialEq)]
 pub enum BacnetValue {
     Real(f32),
@@ -626,7 +628,8 @@ pub fn units_label(code: u32) -> String {
     }
 }
 
-/// Build a ComplexACK ReadProperty REAL response (simulator + tests).
+/// Build a ComplexACK ReadProperty REAL response (tests).
+#[cfg(test)]
 pub fn encode_read_property_real_response(
     object_type: u32,
     instance: u32,

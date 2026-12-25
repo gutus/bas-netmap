@@ -1,4 +1,4 @@
-//! IP network discovery engine (Slice 2): active probes only, no capture
+//! IP network discovery engine: active probes only, no capture
 //! driver needed. Ping sweep, ARP table, MAC OUI vendor, reverse DNS/mDNS
 //! best effort, TCP probe 80/443/502, HTTP/HTTPS title, BACnet/IP Who-Is +
 //! ReadProperty identity, Modbus TCP MEI identification. Duplicate-IP and
@@ -25,9 +25,12 @@ pub struct ScanRequest {
     pub bacnet_port: u16,
     pub broadcast: Option<String>,
     pub wifi_signal_dbm: Option<i32>,
-    /// Simulator scan: probe loopback simulator ports instead of 502/47808.
-    pub simulator_modbus_port: Option<u16>,
-    pub simulator: bool,
+    /// Test-only port override (automated tests use loopback responders).
+    #[serde(default)]
+    pub modbus_port_override: Option<u16>,
+    /// Test-only: probe every host in range and skip ARP/hostname.
+    #[serde(default)]
+    pub loopback_probe: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -65,7 +68,6 @@ pub struct AdvisorFinding {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanResult {
-    pub simulator: bool,
     pub interface_name: String,
     pub scan_range: String,
     pub scanned_hosts: usize,
@@ -333,7 +335,7 @@ fn device_health(device: &DiscoveredDevice) -> u32 {
         score -= 60;
     }
     if device.flags.iter().any(|f| f == "unknown") {
-        score -= 55;
+        score -= 30;
     }
     if device.modbus.as_ref().map(|m| m.exception.is_some()).unwrap_or(false) {
         score -= 25;
@@ -363,7 +365,7 @@ where
         request.interface_kind,
         request.scan_range,
         total,
-        if request.simulator { " · SIMULATOR loopback" } else { "" }
+        if request.loopback_probe { "" } else { "" }
     )];
     let mut warnings = Vec::new();
     match request.interface_kind.as_str() {
@@ -404,7 +406,7 @@ where
         total,
         message: "Reading ARP table…".into(),
     });
-    let arp_entries = if request.simulator { Vec::new() } else { read_arp_table() };
+    let arp_entries = if request.loopback_probe { Vec::new() } else { read_arp_table() };
     let arp = arp_map(&arp_entries);
     let host_set: std::collections::HashSet<Ipv4Addr> = hosts.iter().cloned().collect();
     for ip in arp.keys() {
@@ -420,9 +422,9 @@ where
     ));
     // ICMP may be blocked (or ping unavailable): if nothing answered ping,
     // still probe TCP/BACnet on the range (bounded to /24-sized ranges) so
-    // ICMP-blocked controllers are found. Simulator loopback always probes.
-    let probe_targets: Vec<Ipv4Addr> = if request.simulator || (alive.is_empty() && total <= 254) {
-        if alive.is_empty() && !request.simulator {
+    // ICMP-blocked controllers are found. Loopback test probes.
+    let probe_targets: Vec<Ipv4Addr> = if request.loopback_probe || (alive.is_empty() && total <= 254) {
+        if alive.is_empty() && !request.loopback_probe {
             warnings.push(
                 "No host answered ping — ICMP may be blocked; probing TCP/BACnet directly on the scan range.".into(),
             );
@@ -432,14 +434,14 @@ where
         alive.clone()
     };
 
-    // 3) TCP probes 80/443/502 (or simulator Modbus port) on alive hosts.
+    // 3) TCP probes 80/443/502  on alive hosts.
     progress(ScanProgress {
         stage: "tcp".into(),
         done: 0,
         total: alive.len(),
         message: "Probing TCP 80/443/502…".into(),
     });
-    let modbus_port = request.simulator_modbus_port.unwrap_or(502);
+    let modbus_port = request.modbus_port_override.unwrap_or(502);
     let tcp_results = bounded_map(probe_targets.clone(), move |ip| {
         let mut open = Vec::new();
         for port in [80u16, 443, modbus_port] {
@@ -461,7 +463,7 @@ where
         total: alive.len(),
         message: "BACnet/IP Who-Is…".into(),
     });
-    let broadcast = if request.interface_kind == "vpn" || request.simulator {
+    let broadcast = if request.interface_kind == "vpn" || request.loopback_probe {
         None
     } else {
         request.broadcast.as_deref().and_then(|b| b.parse::<Ipv4Addr>().ok())
@@ -487,7 +489,7 @@ where
         bacnet_map.insert(d.ip.clone(), d);
     }
 
-    // 5) Modbus identification where 502 (or simulator port) is open.
+    // 5) Modbus identification where the Modbus port is open.
     progress(ScanProgress {
         stage: "modbus".into(),
         done: 0,
@@ -522,7 +524,7 @@ where
             device_ips.push(*ip);
         }
     }
-    if request.simulator {
+    if request.loopback_probe {
         for ip in &hosts {
             if !device_ips.contains(ip) {
                 device_ips.push(*ip);
@@ -575,7 +577,7 @@ where
         };
         let web_title = web_url.as_deref().and_then(fetch_web_title);
 
-        let hostname = if request.simulator {
+        let hostname = if request.loopback_probe {
             None
         } else {
             mdns_reverse_name(*ip, Duration::from_millis(250))
@@ -585,11 +587,12 @@ where
         if macs.len() > 1 {
             flags.push("duplicate-ip".into());
         }
+        let producer_known = vendor.as_deref().map(|v| v != "Locally administered / randomized MAC" && v != "Private").unwrap_or(false);
         let identified = bacnet_dev.is_some()
             || modbus_dev.is_some()
             || web_title.is_some()
             || hostname.is_some()
-            || vendor.is_some();
+            || producer_known;
         if !identified {
             flags.push("unknown".into());
         }
@@ -627,8 +630,8 @@ where
             modbus: modbus_dev,
             flags,
             health: 0,
-            link_evidence: if request.simulator {
-                "simulator loopback".into()
+            link_evidence: if request.loopback_probe {
+                "loopback".into()
             } else {
                 "inferred (no SNMP/LLDP confirmation yet)".into()
             },
@@ -681,7 +684,6 @@ where
     });
 
     Ok(ScanResult {
-        simulator: request.simulator,
         interface_name: request.interface_name.clone(),
         scan_range: request.scan_range.clone(),
         scanned_hosts: total,
@@ -733,7 +735,7 @@ mod tests {
             ..Default::default()
         };
         unknown.health = device_health(&unknown);
-        assert!(unknown.health < 50);
+        assert!(unknown.health < 75);
         let (score, deductions, advisor) = ip_health(&[unknown], None, "ethernet");
         assert_eq!(score, 98);
         assert_eq!(deductions.len(), 1);
@@ -741,17 +743,17 @@ mod tests {
     }
 
     #[test]
-    fn simulator_discovery_finds_virtual_devices() {
+    fn loopback_discovery_finds_test_devices() {
         let sim = Simulator::start().expect("simulator starts");
         let request = ScanRequest {
-            interface_name: "lo (simulator)".into(),
+            interface_name: "lo".into(),
             interface_kind: "loopback".into(),
             scan_range: "127.0.0.1/32".into(),
             bacnet_port: sim.bacnet_port,
             broadcast: None,
             wifi_signal_dbm: None,
-            simulator_modbus_port: Some(sim.modbus_port),
-            simulator: true,
+            modbus_port_override: Some(sim.modbus_port),
+            loopback_probe: true,
         };
         let result = run_scan(&request, |_| {}).expect("scan runs");
         assert_eq!(result.devices.len(), 1, "devices: {:?}", result.devices);
@@ -764,8 +766,8 @@ mod tests {
         );
         let modbus = device.modbus.as_ref().expect("Modbus virtual device found");
         assert_eq!(modbus.vendor_name.as_deref(), Some("Simulator Controls"));
-        assert_eq!(modbus.sample_registers, vec![2304, 126, 500, 0]);
-        assert!(result.simulator);
+        assert_eq!(modbus.registers, vec![2304, 126, 500, 0]);
+        assert!(!result.devices.is_empty());
         sim.stop();
     }
 }

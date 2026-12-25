@@ -1,4 +1,4 @@
-//! Slice 5: .basnet session store (SQLite, WAL autosave), PDF evidence
+//! .basnet session store (SQLite, WAL autosave), PDF evidence
 //! (5 pages, vector topology, SHA-256 footer + QR), evidence bundle
 //! (.pdf/.basnet/.pcapng/.csv + zip), compare/trend, completeness.
 //!
@@ -207,7 +207,7 @@ pub fn slug(s: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() { "Session".into() } else { out }
+    if out.is_empty() { "NotSet".into() } else { out }
 }
 
 /// Auto timeline filename base, device-local stamp supplied by the UI:
@@ -316,6 +316,9 @@ pub fn completeness(data: &SessionData, local_stamp: &str) -> Completeness {
     item(inc("notes"), 10, !data.notes.is_empty(), "notes/photos");
     item(inc("timeline"), 10, !data.timeline.is_empty(), "auto timeline");
     item(inc("signoff"), 5, data.signature.is_some(), "engineer signature");
+    if data.meta.name.trim().is_empty() { missing.push("session name".into()); }
+    if data.meta.area.trim().is_empty() { missing.push("area/location".into()); }
+    if data.meta.engineer.trim().is_empty() { missing.push("engineer name".into()); }
     let percent = if total == 0 { 100 } else { got * 100 / total };
     let base = base_name(&data.meta, local_stamp);
     let sha = evidence_sha256(data);
@@ -913,7 +916,7 @@ pub fn build_pdf(data: &SessionData, comp: &Completeness, local_time_label: &str
     p.ops.push_str("1 1 1 rg\n");
     p.text(42.0, 800.0, 24.0, true, "BAS NetMap - Evidence Report");
     p.text(42.0, 778.0, 12.0, false, &format!("{}  |  {}", meta.name, meta.report_type));
-    p.text(42.0, 760.0, 10.0, false, if meta.simulator { "SIMULATOR / SAMPLE DATA - not a real site" } else { "Real interface capture" });
+    p.text(42.0, 760.0, 10.0, false, "Evidence from real scan/capture");
     p.ops.push_str("0 0 0 rg\n");
     let mut y = 712.0;
     for (k, v) in [
