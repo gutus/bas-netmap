@@ -39,7 +39,7 @@ fn app_info() -> AppInfo {
     AppInfo {
         name: "BAS NetMap".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        mode: "Slice 4 · health + advisor + watch + live values + IP tools/SNMP".to_string(),
+        mode: "Slice 5 · PDF evidence + sessions".to_string(),
     }
 }
 
@@ -354,6 +354,70 @@ async fn snmp_probe(
     .map_err(|e| e.to_string())
 }
 
+// ------------------------------------------------------------ Slice 5
+
+#[tauri::command]
+fn session_save(data: modules::evidence::SessionData) -> Result<String, String> {
+    let dir = modules::evidence::library_dir();
+    let path = dir.join(format!("session{:03}.basnet", data.meta.number));
+    modules::evidence::save_session(&path, &data)?;
+    Ok(path.display().to_string())
+}
+
+/// Autosave during capture/scan/watch: same WAL store, debounced in UI.
+#[tauri::command]
+fn session_autosave(data: modules::evidence::SessionData) -> Result<String, String> {
+    session_save(data)
+}
+
+#[tauri::command]
+fn session_list() -> Vec<modules::evidence::SessionSummary> {
+    modules::evidence::list_sessions(&modules::evidence::library_dir())
+}
+
+#[tauri::command]
+fn session_trend() -> Vec<serde_json::Value> {
+    modules::evidence::health_trend(&modules::evidence::library_dir())
+}
+
+#[tauri::command]
+fn session_next_number() -> u32 {
+    modules::evidence::next_session_number(&modules::evidence::library_dir())
+}
+
+#[tauri::command]
+fn session_open(path: String) -> Result<modules::evidence::SessionData, String> {
+    modules::evidence::load_session(std::path::Path::new(&path))
+}
+
+#[tauri::command]
+fn session_compare(
+    old_path: String,
+    current: modules::evidence::SessionData,
+) -> Result<modules::evidence::CompareResult, String> {
+    let old = modules::evidence::load_session(std::path::Path::new(&old_path))?;
+    Ok(modules::evidence::compare_sessions(&old, &current))
+}
+
+#[tauri::command]
+fn evidence_preview(
+    data: modules::evidence::SessionData,
+    local_stamp: String,
+) -> modules::evidence::Completeness {
+    modules::evidence::completeness(&data, &local_stamp)
+}
+
+#[tauri::command]
+async fn evidence_export(
+    request: modules::evidence::ExportRequest,
+) -> Result<modules::evidence::BundleResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::evidence::export_bundle(&request, &modules::evidence::evidence_root())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -385,7 +449,16 @@ pub fn run() {
             subnet_calculate,
             ip_tools,
             dhcp_check,
-            snmp_probe
+            snmp_probe,
+            session_save,
+            session_autosave,
+            session_list,
+            session_trend,
+            session_next_number,
+            session_open,
+            session_compare,
+            evidence_preview,
+            evidence_export
         ])
         .run(tauri::generate_context!())
         .expect("error while running BAS NetMap");

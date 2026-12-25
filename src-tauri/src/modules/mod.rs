@@ -42,17 +42,10 @@ pub mod tools;
 /// Slice 4: read live values (BACnet present-value, Modbus scaling).
 pub mod values;
 
-/// Slice 5: .basnet session store (SQLite + attachments), autosave,
-/// offline reopen, compare/trend. Timestamps stored UTC + capture offset.
-pub mod session {
-    pub const SLICE: u8 = 5;
-}
-
-/// Slice 5: PDF evidence, auto filename, signature, bundle
-/// (.pdf/.basnet/.pcapng/.csv), SHA-256 + QR verification.
-pub mod export {
-    pub const SLICE: u8 = 5;
-}
+/// Slice 5: .basnet session store (SQLite WAL autosave, offline reopen,
+/// compare/trend) + PDF evidence (5 pages, SHA-256 + QR, signature-only
+/// sign-off) + same-basename bundle/zip. UTC + offset stored.
+pub mod evidence;
 
 /// Optional passive IP network capture: detect Npcap (Windows) / libpcap
 /// (macOS/Linux) and guide install. Never bundle free Npcap without the
