@@ -118,27 +118,50 @@ pub fn parse_fc03_pdu(pdu: &[u8]) -> Result<Vec<u16>, String> {
     Ok(regs)
 }
 
-fn transact(stream: &mut TcpStream, frame: &[u8]) -> Result<Vec<u8>, String> {
-    stream.write_all(frame).map_err(|e| e.to_string())?;
+fn read_frame(stream: &mut TcpStream) -> Result<(u16, Vec<u8>), String> {
     let mut header = [0u8; 7];
     stream.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let transaction = u16::from_be_bytes([header[0], header[1]]);
+    let protocol = u16::from_be_bytes([header[2], header[3]]);
     let length = u16::from_be_bytes([header[4], header[5]]) as usize;
-    if length == 0 || length > 1024 {
-        return Err("Invalid Modbus MBAP length".into());
+    if protocol != 0 || length == 0 || length > 1024 {
+        return Err("Invalid Modbus MBAP header".into());
     }
     // length includes unit id byte already read in header.
     let mut pdu = vec![0u8; length - 1];
     stream.read_exact(&mut pdu).map_err(|e| e.to_string())?;
-    Ok(pdu)
+    Ok((transaction, pdu))
+}
+
+fn transact(stream: &mut TcpStream, frame: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = u16::from_be_bytes([frame[0], frame[1]]);
+    stream.write_all(frame).map_err(|e| e.to_string())?;
+    let _ = stream.flush();
+    // Skip stale/mismatched frames (e.g. a late reply to an earlier request
+    // on a reused connection) until our transaction answers. Bounded so a
+    // chatty peer cannot loop us forever; socket timeout bounds each read.
+    for _ in 0..8 {
+        let (transaction, pdu) = read_frame(stream)?;
+        if transaction == expected {
+            return Ok(pdu);
+        }
+    }
+    Err("No Modbus response with matching transaction id".into())
+}
+
+fn connect(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<TcpStream> {
+    let addr = std::net::SocketAddr::from((ip, port));
+    let stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    Some(stream)
 }
 
 /// Identify a Modbus TCP device read-only. Tries unit ids 1 then 255
 /// (gateway) for MEI, then a safe FC03 read of 40001-40004.
 pub fn identify(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ModbusDevice> {
-    let addr = std::net::SocketAddr::from((ip, port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut stream = connect(ip, port, timeout)?;
     let mut device = ModbusDevice {
         ip: ip.to_string(),
         unit_id: 1,
@@ -175,19 +198,35 @@ pub fn identify(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ModbusDevi
             Err(_) => continue,
         }
     }
-    // Safe read-only register sample.
-    if let Ok(pdu) = transact(&mut stream, &encode_fc03_request(0x4E4E, device.unit_id, 0, 4)) {
-        match parse_fc03_pdu(&pdu) {
-            Ok(regs) => {
-                answered = true;
-                device.sample_registers = regs;
+    // Safe read-only register sample. Retry on a fresh connection: some
+    // devices/gateways (and loaded CI runners) drop or delay the second
+    // request on a reused socket after MEI, which previously left
+    // sample_registers empty on Windows/macOS while MEI succeeded.
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(60));
+            match connect(ip, port, timeout) {
+                Some(fresh) => stream = fresh,
+                None => continue,
             }
-            Err(e) => {
-                answered = true;
-                if device.exception.is_none() {
-                    device.exception = Some(e);
+        }
+        match transact(&mut stream, &encode_fc03_request(0x4E4E, device.unit_id, 0, 4)) {
+            Ok(pdu) => match parse_fc03_pdu(&pdu) {
+                Ok(regs) if !regs.is_empty() => {
+                    answered = true;
+                    device.sample_registers = regs;
+                    break;
                 }
-            }
+                Ok(_) => continue, // empty reply: retry fresh
+                Err(e) => {
+                    answered = true;
+                    if device.exception.is_none() {
+                        device.exception = Some(e);
+                    }
+                    break;
+                }
+            },
+            Err(_) => continue,
         }
     }
     if answered {
@@ -233,10 +272,7 @@ pub fn read_registers_tcp(
     if function != 3 && function != 4 {
         return Err("Read-only: only FC03/FC04 allowed".into());
     }
-    let addr = std::net::SocketAddr::from((ip, port));
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let mut stream = connect(ip, port, timeout).ok_or("Modbus TCP connect failed")?;
     let mut pdu = vec![function];
     pdu.extend_from_slice(&address.to_be_bytes());
     pdu.extend_from_slice(&quantity.to_be_bytes());
@@ -327,6 +363,27 @@ mod tests {
         assert_eq!(parse_fc03_pdu(&frame[7..]).unwrap(), vec![2304, 126]);
         let frame = encode_exception_response(2, 1, 0x03, 2);
         assert!(parse_fc03_pdu(&frame[7..]).unwrap_err().contains("exception 02"));
+    }
+
+    #[test]
+    fn transact_skips_stale_transaction_frame() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 12];
+            stream.read_exact(&mut req).unwrap();
+            // Stale reply (wrong transaction) then the real FC03 reply,
+            // possibly coalesced into one segment.
+            let mut out = encode_fc03_response(0x1111, 1, &[9, 9]);
+            out.extend_from_slice(&encode_fc03_response(0x4E4E, 1, &[2304, 126, 500, 0]));
+            stream.write_all(&out).unwrap();
+        });
+        let mut stream = connect(Ipv4Addr::LOCALHOST, port, Duration::from_secs(2)).unwrap();
+        let pdu = transact(&mut stream, &encode_fc03_request(0x4E4E, 1, 0, 4)).unwrap();
+        assert_eq!(parse_fc03_pdu(&pdu).unwrap(), vec![2304, 126, 500, 0]);
+        server.join().unwrap();
     }
 
     #[test]

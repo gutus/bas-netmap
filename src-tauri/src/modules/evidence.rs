@@ -1521,7 +1521,7 @@ mod tests {
             local_time_label: "25 Dec 2026 05:38 Asia/Jakarta".into(),
         };
         let r = export_bundle(&req, &dir).unwrap();
-        assert!(r.directory.ends_with("2026/12/Level3-PlantRoom"), "{}", r.directory);
+        assert!(r.directory.replace('\\', "/").ends_with("2026/12/Level3-PlantRoom"), "{}", r.directory);
         for p in [&r.pdf, &r.basnet, &r.pcapng, &r.csv, &r.zip] {
             assert!(Path::new(p).is_file(), "missing {p}");
             assert!(p.contains(&r.base_name));
