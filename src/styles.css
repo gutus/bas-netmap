@@ -1,0 +1,86 @@
+* { box-sizing: border-box; }
+body { margin: 0; background: #070d1a; }
+.app { font-family: system-ui, sans-serif; background: #0b1220; color: #e5eefc; min-height: 100vh; padding: 16px; max-width: 1280px; margin: 0 auto; }
+.small { font-size: 11.5px; opacity: .78; line-height: 1.55; }
+.brand { font-size: 22px; font-weight: 900; }
+.brand span { color: #38bdf8; }
+.head { display: grid; grid-template-columns: 1fr auto; gap: 12px; align-items: start; }
+.clock { text-align: right; min-width: 190px; }
+.clock b { font-size: 24px; display: block; font-variant-numeric: tabular-nums; }
+.live { color: #4ade80; font-weight: 900; }
+.chips { display: flex; flex-wrap: wrap; gap: 7px; margin: 10px 0; align-items: center; }
+.btn, .chipBtn { border: 1px solid #334155; background: #16263f; color: #e5eefc; border-radius: 999px; padding: 8px 12px; font-weight: 800; font-size: 12px; cursor: pointer; }
+.chipBtn { padding: 6px 10px; font-size: 11.5px; }
+.btn:disabled, .chipBtn:disabled { opacity: .38; cursor: not-allowed; }
+.on { background: #0284c7 !important; color: #fff; }
+.primary { background: #0284c7; color: #fff; border-color: transparent; }
+.danger { background: #7f1d1d !important; color: #fecaca; }
+.notice { background: #13243f; border: 1px solid #1e3a5f; border-radius: 10px; padding: 9px 12px; font-size: 12.5px; margin: 8px 0; }
+.sec { border: 1px solid #1e3a5f; border-radius: 13px; margin-top: 10px; overflow: hidden; background: #0e1930; }
+.secHead { width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 10px; background: #13243f; color: #e5eefc; border: 0; padding: 13px 14px; text-align: left; cursor: pointer; }
+.secHead b { font-size: 14px; }
+.badge { white-space: nowrap; border-radius: 999px; padding: 4px 9px; background: #0b1220; border: 1px solid #334155; font-size: 11px; font-weight: 900; }
+.body { padding: 13px; display: flex; flex-direction: column; gap: 11px; }
+.chev { font-size: 16px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 11px; }
+.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 11px; }
+.card { background: #111c30; border: 1px solid #1e3a5f; border-radius: 12px; padding: 12px; font-size: 12.5px; line-height: 1.55; min-width: 0; }
+.card b.t { display: block; margin-bottom: 7px; }
+label { font-size: 11px; opacity: .9; display: block; margin: 7px 0; }
+input, select { width: 100%; background: #0b1220; border: 1px solid #334155; color: #fff; border-radius: 8px; padding: 8px; font-size: 12.5px; margin-top: 3px; }
+input[type="range"] { padding: 0; }
+.kv { display: flex; justify-content: space-between; gap: 10px; padding: 6px 0; border-bottom: 1px solid #1e293b; }
+.kv span { opacity: .72; }
+.kv b { text-align: right; }
+.healthBox { display: grid; grid-template-columns: auto 1fr; gap: 14px; align-items: center; }
+.score { font-size: 58px; font-weight: 900; color: #fbbf24; line-height: 1; }
+.grow { min-width: 0; }
+.bar { height: 9px; background: #1e293b; border-radius: 99px; overflow: hidden; margin: 4px 0 8px; }
+.bar i { display: block; height: 100%; background: #38bdf8; }
+.bar i.amber { background: #f59e0b; }
+.bar i.greenBar { background: #22c55e; }
+.map { position: relative; height: 370px; background: linear-gradient(#12325b22 1px, transparent 1px), linear-gradient(90deg, #12325b22 1px, transparent 1px), #081426; background-size: 28px 28px; border: 1px solid #1e3a5f; border-radius: 13px; overflow: hidden; }
+.zone { position: absolute; left: 10px; right: 10px; border: 1px dashed #2563eb66; border-radius: 11px; padding: 7px; }
+.zoneEth { top: 10px; height: 212px; }
+.zoneSer { top: 235px; height: 122px; border-color: #f59e0b66; }
+.zone span { font-size: 10.5px; font-weight: 900; letter-spacing: .06em; color: #93c5fd; }
+.zoneSer span { color: #fcd34d; }
+svg.links { position: absolute; inset: 0; width: 100%; height: 100%; }
+.node { position: absolute; transform: translate(-50%, -50%); width: 116px; background: #111c30; border: 2px solid #22c55e; border-radius: 11px; padding: 7px; text-align: center; font-size: 10.5px; line-height: 1.35; cursor: pointer; color: #e5eefc; }
+.node b { display: block; font-size: 11.5px; }
+.node.warn { border-color: #f59e0b; }
+.node.bad { border-color: #ef4444; }
+.node.sel { box-shadow: 0 0 0 3px #38bdf8; }
+.frame { display: grid; grid-template-columns: 78px 1fr auto; gap: 8px; padding: 8px; border-bottom: 1px solid #1e293b; font-size: 12px; cursor: pointer; align-items: center; }
+.frame:hover, .selFrame { background: #16263f; }
+.err { color: #f87171; font-weight: 900; }
+.ok { color: #4ade80; font-weight: 900; }
+.star { background: none; border: 0; color: #fbbf24; font-size: 16px; cursor: pointer; }
+.check { display: flex; gap: 9px; padding: 9px 0; border-bottom: 1px solid #1e293b; font-size: 12.5px; line-height: 1.5; opacity: 1; }
+.check input { width: auto; margin-top: 3px; }
+.crit { color: #f87171; font-weight: 900; }
+.high { color: #fbbf24; font-weight: 900; }
+.linkBtn { background: none; border: 0; color: #38bdf8; cursor: pointer; font-weight: 800; font-size: 11.5px; }
+.pages { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; }
+.page { background: #f8fafc; color: #0f172a; border-radius: 9px; padding: 10px; min-height: 118px; font-size: 11px; line-height: 1.5; }
+.page b { display: block; font-size: 12px; }
+canvas.sig { width: 100%; height: 110px; background: #fff; border-radius: 10px; touch-action: none; display: block; }
+.mono { font-family: ui-monospace, monospace; font-size: 11px; word-break: break-all; }
+.fileBtn { display: inline-block; }
+footer { margin-top: 12px; }
+/* Field mode: large touch targets for site/gloves/glare */
+.app.field { font-size: 17px; }
+.app.field .btn, .app.field .chipBtn { padding: 16px 20px; font-size: 16px; min-height: 56px; }
+.app.field .secHead { padding: 20px; }
+.app.field .secHead b { font-size: 18px; }
+.app.field input, .app.field select { padding: 14px; font-size: 16px; min-height: 52px; }
+.app.field .node { width: 140px; font-size: 13px; padding: 12px; }
+.app.field .small { font-size: 14px; }
+@media (max-width: 860px) {
+  .grid, .grid3 { grid-template-columns: 1fr; }
+  .pages { grid-template-columns: 1fr 1fr; }
+  .clock { min-width: 140px; }
+  .clock b { font-size: 19px; }
+  .node { width: 90px; font-size: 9.5px; }
+  .map { height: 400px; }
+}
