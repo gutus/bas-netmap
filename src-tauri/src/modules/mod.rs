@@ -1,17 +1,28 @@
-//! Backend module map for later slices. Each module is a documented stub in
-//! Slice 1 so the approved design has a home in code without pretending the
-//! function exists yet.
+//! Backend modules. Slice 2 implements IP network discovery; later slices
+//! remain documented stubs so the approved design has a home in code
+//! without pretending the function exists yet.
 
-/// Slice 2: Ethernet discovery (ping sweep, ARP, vendor OUI, web detection,
-/// SNMP/LLDP), Safe Apply + Auto-Restore platform layer per OS.
-pub mod discovery {
-    pub const SLICE: u8 = 2;
-}
+/// Slice 2: laptop interface enumeration (Ethernet/Wi-Fi/tether/VPN/
+/// virtual/loopback) + Wi-Fi detail best effort.
+pub mod interfaces;
 
-/// Slice 2–3: BACnet/IP, Modbus TCP, Modbus RTU, BACnet MS/TP, raw hex.
-pub mod protocols {
-    pub const SLICE: u8 = 2;
-}
+/// Slice 2: subnet/range math, OUI vendor, ARP parse, ping, mDNS reverse.
+pub mod netutil;
+
+/// Slice 2: BACnet/IP Who-Is/I-Am + ReadProperty identity (read-only).
+pub mod bacnet;
+
+/// Slice 2: Modbus TCP MEI identification + safe register read (read-only).
+pub mod modbus;
+
+/// Slice 2: IP network discovery engine + IP health from scan evidence.
+pub mod discovery;
+
+/// Slice 2: Safe Apply + Auto-Restore platform layer per OS.
+pub mod safe_apply;
+
+/// Slice 2: loopback virtual BACnet/IP + Modbus TCP simulator responders.
+pub mod simulator;
 
 /// Slice 3: serial ports, listen-only capture, active-read polling.
 pub mod serial {
@@ -22,7 +33,7 @@ pub mod serial {
 pub mod health {
     pub const SLICE: u8 = 4;
 
-    /// Weighted deduction model mirrored by the Slice 1 simulator UI.
+    /// Weighted deduction model mirrored by the simulator UI.
     pub fn score_from_deductions(deductions: &[u32]) -> u32 {
         100u32.saturating_sub(deductions.iter().sum())
     }
@@ -45,6 +56,8 @@ pub mod health {
 }
 
 /// Slice 4: troubleshooter advisor rules from scan/capture evidence.
+/// (Slice 2 already generates advisor findings from IP scan evidence in
+/// `discovery::ip_health`; Slice 4 unifies serial + IP rules + retest.)
 pub mod advisor {
     pub const SLICE: u8 = 4;
 }
@@ -61,7 +74,7 @@ pub mod export {
     pub const SLICE: u8 = 5;
 }
 
-/// Optional passive Ethernet capture: detect Npcap (Windows) / libpcap
+/// Optional passive IP network capture: detect Npcap (Windows) / libpcap
 /// (macOS/Linux) and guide install. Never bundle free Npcap without the
 /// required OEM/redistribution license.
 pub mod capture_driver {

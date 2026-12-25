@@ -1,6 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { ADVISOR, DEVICES, FAULTS, FRAMES, type Device, type FaultKey } from "./simulator";
+import {
+  deviceDetail,
+  interfaceLabel,
+  type NetInterface,
+  type SafeApplyPlan,
+  type ScanResult,
+  type SimulatorInfo,
+} from "./discovery";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const slug = (s: string) =>
@@ -36,14 +45,23 @@ export default function App() {
   const clock = useClock();
   const [open, setOpen] = useState(2);
   const [fieldMode, setFieldMode] = useState(false);
-  const [notice, setNotice] = useState("Simulator mode — sample data only. Real scan arrives in Slice 2.");
+  const [notice, setNotice] = useState("Simulator mode — sample data only. Switch to Real interface for a live IP scan (Slice 2).");
+  const [mode, setMode] = useState<"simulator" | "real">("simulator");
+  const [interfaces, setInterfaces] = useState<NetInterface[]>([]);
+  const [ifaceKey, setIfaceKey] = useState("");
+  const [scanResult, setScanResult] = useState<ScanResult | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState("");
+  const [timelineLog, setTimelineLog] = useState<string[]>([]);
+  const [safePlan, setSafePlan] = useState<SafeApplyPlan | null>(null);
+  const [simInfo, setSimInfo] = useState<SimulatorInfo | null>(null);
   const [appInfo, setAppInfo] = useState("");
 
   // Section 1 state
   const [sessionName, setSessionName] = useState("Tower A AHU Troubleshooting");
   const [area, setArea] = useState("Level 3 Plant Room");
   const [engineer, setEngineer] = useState("Gutus");
-  const [eth, setEth] = useState({ iface: "Ethernet adapter", profile: "Private", mode: "Static IP", ip: "192.168.1.10", cidr: "/24", gateway: "192.168.1.1", dns: "", scan: "192.168.1.0/24", bacnetPort: "47808" });
+  const [eth, setEth] = useState({ iface: "Network interface", profile: "Private", mode: "Static IP", ip: "192.168.1.10", cidr: "/24", gateway: "192.168.1.1", dns: "", scan: "192.168.1.0/24", bacnetPort: "47808" });
   const [ser, setSer] = useState({ port: "COM3 — USB-RS485", protocol: "Auto-detect", baud: "9600", format: "8N1", range: "1–32", mode: "Listen-only" });
   const [presets, setPresets] = useState<string[]>([]);
   const [presetName, setPresetName] = useState("");
@@ -52,9 +70,11 @@ export default function App() {
   const [faults, setFaults] = useState<Record<FaultKey, boolean>>({ silentSlave: true, crc: true, vfdException: true, unknown: true });
   const activeFaults = FAULTS.filter((f) => faults[f.key]);
   const health = 100 - activeFaults.reduce((a, f) => a + f.deduction, 0);
-  const ethScore = Math.max(0, 87 - activeFaults.filter((f) => f.scope === "ethernet").reduce((a, f) => a + f.deduction, 0));
+  const ipScoreSim = Math.max(0, 87 - activeFaults.filter((f) => f.scope === "ip").reduce((a, f) => a + f.deduction, 0));
+  const displayHealth = scanResult ? scanResult.ip_score : health;
+  const displayIpScore = scanResult ? scanResult.ip_score : ipScoreSim;
+  const displayHealthLabel = displayHealth >= 85 ? "GOOD" : displayHealth >= 65 ? "FAIR" : displayHealth >= 40 ? "POOR" : "CRITICAL";
   const serScore = Math.max(0, 85 - activeFaults.filter((f) => f.scope === "serial").reduce((a, f) => a + f.deduction, 0));
-  const healthLabel = health >= 85 ? "GOOD" : health >= 65 ? "FAIR" : health >= 40 ? "POOR" : "CRITICAL";
 
   // Section 2 state
   const [filter, setFilter] = useState("all");
@@ -84,10 +104,155 @@ export default function App() {
     invoke<{ name: string; version: string; mode: string }>("app_info")
       .then((i) => setAppInfo(`${i.name} v${i.version} · ${i.mode}`))
       .catch(() => setAppInfo("Browser preview — Tauri backend not attached"));
+    invoke<NetInterface[]>("list_network_interfaces")
+      .then((list) => {
+        setInterfaces(list);
+        const first = list.find((i) => i.ipv4 && !i.is_loopback) ?? list[0];
+        if (first) selectInterface(first, list);
+      })
+      .catch(() => setInterfaces([]));
+    const unlisten = listen<{ stage: string; done: number; total: number; message: string }>(
+      "scan-progress",
+      (e) => setScanProgress(`${e.payload.message} (${e.payload.done}/${e.payload.total})`),
+    );
+    return () => { unlisten.then((f) => f()).catch(() => {}); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const selectedIface = interfaces.find((i) => `${i.name}|${i.ipv4 ?? ""}` === ifaceKey);
+
+  function selectInterface(iface: NetInterface, _list?: NetInterface[]) {
+    setIfaceKey(`${iface.name}|${iface.ipv4 ?? ""}`);
+    setEth((e) => ({
+      ...e,
+      iface: iface.name,
+      ip: iface.ipv4 ?? e.ip,
+      cidr: iface.netmask ?? e.cidr,
+      gateway: iface.gateway ?? e.gateway,
+      scan: iface.cidr ?? e.scan,
+    }));
+    if (iface.warning) setNotice(iface.warning);
+  }
+
+  const logTimeline = (entries: string[]) =>
+    setTimelineLog((t) => [...entries.map((e) => `${clock.time} · ${e}`), ...t].slice(0, 30));
+
+  async function startScan() {
+    setOpen(2);
+    if (scanning) return;
+    setScanning(true);
+    setScanProgress("Starting scan…");
+    try {
+      if (mode === "simulator") {
+        const info = await invoke<SimulatorInfo>("simulator_start");
+        setSimInfo(info);
+        const result = await invoke<ScanResult>("scan_network", {
+          request: {
+            interface_name: "lo (simulator)",
+            interface_kind: "loopback",
+            scan_range: info.scan_range,
+            bacnet_port: info.bacnet_port ?? 47808,
+            broadcast: null,
+            wifi_signal_dbm: null,
+            simulator_modbus_port: info.modbus_port,
+            simulator: true,
+          },
+        });
+        setScanResult(result);
+        logTimeline(result.timeline);
+        setNotice(`Simulator scan complete — loopback virtual BACnet/IP #${info.bacnet_instance} + Modbus TCP found. SIMULATOR, not a real site. IP health ${result.ip_score}.`);
+      } else {
+        if (!selectedIface) throw new Error("No network interface selected — check Section 1.");
+        const result = await invoke<ScanResult>("scan_network", {
+          request: {
+            interface_name: selectedIface.name,
+            interface_kind: selectedIface.kind,
+            scan_range: eth.scan,
+            bacnet_port: Number(eth.bacnetPort) || 47808,
+            broadcast: selectedIface.broadcast,
+            wifi_signal_dbm: selectedIface.wifi?.signal_dbm ?? null,
+            simulator_modbus_port: null,
+            simulator: false,
+          },
+        });
+        setScanResult(result);
+        logTimeline(result.timeline);
+        setNotice(
+          `Real scan complete on ${selectedIface.name}: ${result.devices.length} device(s), IP health ${result.ip_score}. ${result.warnings.join(" ")}`,
+        );
+      }
+    } catch (err) {
+      setNotice(
+        mode === "simulator"
+          ? "Simulator scan needs the Tauri desktop backend (browser preview shows sample topology only)."
+          : `Scan failed: ${String(err)}`,
+      );
+    } finally {
+      setScanning(false);
+      setScanProgress("");
+    }
+  }
+
+  const connectionSettings = (snapshot: boolean) => ({
+    interface_name: eth.iface,
+    mode: snapshot ? "dhcp" : eth.mode === "DHCP" ? "dhcp" : "static",
+    ip: snapshot ? null : eth.ip || null,
+    netmask: snapshot ? null : eth.cidr.startsWith("/") ? null : eth.cidr || null,
+    gateway: snapshot ? null : eth.gateway || null,
+    dns: snapshot ? null : eth.dns || null,
+    profile: eth.profile,
+  });
+
+  async function safeApply(action: "plan" | "execute" | "restore") {
+    try {
+      if (action === "restore") {
+        const results = await invoke<{ label: string; success: boolean; output: string }[]>("safe_restore");
+        logTimeline([`Safe Apply restore: ${results.map((r) => `${r.label} ${r.success ? "OK" : "FAILED"}`).join("; ")}`]);
+        setNotice(`Restore finished: ${results.map((r) => `${r.label} ${r.success ? "✓" : "✗ " + r.output}`).join(" · ")}`);
+        return;
+      }
+      if (action === "execute") {
+        if (!window.confirm(`Apply connection settings to ${eth.iface}? Previous settings are snapshotted for auto-restore. Admin rights may be required.`)) return;
+        const results = await invoke<{ label: string; success: boolean; output: string }[]>(
+          "safe_apply_execute",
+          { target: connectionSettings(false), snapshot: connectionSettings(true) },
+        );
+        logTimeline([`Safe Apply executed on ${eth.iface}: ${results.map((r) => `${r.label} ${r.success ? "OK" : "FAILED"}`).join("; ")}`]);
+        setNotice(`Apply finished: ${results.map((r) => `${r.label} ${r.success ? "✓" : "✗ " + r.output}`).join(" · ")}. Post-apply tests: link → gateway ping → BACnet Who-Is (Start scan) → Modbus poll. Restore anytime.`);
+        return;
+      }
+      const plan = await invoke<SafeApplyPlan>("safe_apply_plan", {
+        target: connectionSettings(false),
+        snapshot: connectionSettings(true),
+      });
+      setSafePlan(plan);
+      logTimeline(plan.timeline);
+      setNotice(
+        plan.conflict_found
+          ? `⚠ IP-conflict guard: ${plan.conflict_detail} — apply would be blocked.`
+          : `Safe Apply dry-run ready. ${plan.conflict_detail}. ${plan.admin_message}`,
+      );
+    } catch (err) {
+      setNotice(`Safe Apply: ${String(err)}`);
+    }
+  }
 
   useEffect(() => {
     if (!pinging || !device.ip) return;
+    if (scanResult) {
+      let cancelled = false;
+      const tick = async () => {
+        try {
+          const r = await invoke<{ ip: string; ms: number | null }>("ping_device", { ip: device.ip });
+          if (!cancelled) setPingSamples((s) => [...s.slice(-29), r.ms]);
+        } catch {
+          if (!cancelled) setPingSamples((s) => [...s.slice(-29), null]);
+        }
+      };
+      tick();
+      const t = setInterval(tick, 1000);
+      return () => { cancelled = true; clearInterval(t); };
+    }
     const t = setInterval(() => {
       setPingSamples((s) => {
         const lost = Math.random() < (device.pingLoss ?? 0);
@@ -96,15 +261,39 @@ export default function App() {
       });
     }, 1000);
     return () => clearInterval(t);
-  }, [pinging, device]);
+  }, [pinging, device, scanResult]);
 
   const baseName = useMemo(
-    () => `${clock.stamp}_${slug(sessionName)}_${slug(area)}_${slug(engineer)}_Health${health}_${reportType}_Session003`,
-    [clock.stamp, sessionName, area, engineer, health, reportType],
+    () => `${clock.stamp}_${slug(sessionName)}_${slug(area)}_${slug(engineer)}_Health${displayHealth}_${reportType}_Session003`,
+    [clock.stamp, sessionName, area, engineer, displayHealth, reportType],
   );
 
-  const visibleDevices = DEVICES.filter((d) => {
-    if (d.fault && !faults[d.fault] && (d.id === "unknown")) return false;
+  const linkIcon = selectedIface?.icon ?? "🌐";
+  const scannedDevices: Device[] = scanResult
+    ? scanResult.devices.map((d, idx) => {
+        const cols = Math.max(1, Math.ceil(Math.sqrt(scanResult.devices.length * 2)));
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        return {
+          id: `scan-${d.ip}`,
+          name: `${linkIcon} ${d.name}`,
+          sub: `${d.ip}${d.bacnet ? ` · BACnet #${d.bacnet.instance}` : ""}${d.modbus ? " · Modbus TCP" : ""}${d.flags.includes("unknown") ? " · UNKNOWN" : ""}${d.flags.includes("duplicate-ip") ? " · DUPLICATE IP" : ""}`,
+          health: d.health,
+          x: cols === 1 ? 50 : 12 + (col * 76) / Math.max(1, cols - 1),
+          y: 18 + row * 16,
+          zone: "ip" as const,
+          protocols: d.protocols,
+          ip: d.ip,
+          detail: deviceDetail(d),
+          web: d.web_url ? [{ label: d.web_url, url: d.web_url }] : [],
+        };
+      })
+    : [];
+  const allDevices: Device[] = scanResult
+    ? [...scannedDevices, ...(mode === "simulator" ? DEVICES.filter((d) => d.zone === "serial") : [])]
+    : DEVICES;
+  const visibleDevices = allDevices.filter((d) => {
+    if (!scanResult && d.fault && !faults[d.fault] && d.id === "unknown") return false;
     if (filter === "all") return true;
     if (filter === "problems") return d.health < 75;
     return d.protocols.includes(filter);
@@ -117,7 +306,15 @@ export default function App() {
     return f.filter === frameFilter;
   });
 
-  const advisorItems = ADVISOR.filter((a) => !a.fault || faults[a.fault]);
+  const advisorItems = scanResult
+    ? scanResult.advisor.map((a, i) => ({
+        id: `scan-a${i}`,
+        priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+        text: a.text,
+        gain: a.gain,
+        frameId: undefined as string | undefined,
+      }))
+    : ADVISOR.filter((a) => !a.fault || faults[a.fault]);
   const advisorDone = advisorItems.filter((a) => checked.has(a.id)).length;
   const advisorGain = advisorItems.filter((a) => !checked.has(a.id)).reduce((s, a) => s + a.gain, 0);
   const completeness = signed ? 100 : 92;
@@ -167,7 +364,7 @@ export default function App() {
           <div className="brand">BAS <span>NetMap</span> · Unified</div>
           <div className="small">
             {sessionName} · {area} · Engineer {engineer}<br />
-            Session #003 · <span className="live">● LIVE SESSION</span> · autosaving · <b>SIMULATOR / SAMPLE DATA</b>
+            Session #003 · <span className="live">● LIVE SESSION</span> · autosaving · <b>{mode === "simulator" ? "SIMULATOR / SAMPLE DATA" : `REAL INTERFACE${selectedIface ? ` · ${selectedIface.name}` : ""}`}</b>
             {appInfo ? <><br />{appInfo}</> : null}
           </div>
         </div>
@@ -181,18 +378,20 @@ export default function App() {
 
       <div className="chips">
         <button className="btn" onClick={() => setNotice("Simulator: session save arrives with the session store (Slice 5). Autosave state shown only.")}>💾 Save session</button>
-        <button className="btn primary" onClick={() => { setOpen(2); setNotice("Simulator scan refreshed sample topology. Real Ethernet/serial scan: Slice 2–3."); }}>▶ Start scan / Rescan</button>
+        <button className="btn primary" disabled={scanning} onClick={startScan}>{scanning ? "⏳ Scanning…" : "▶ Start scan / Rescan"}</button>
+        <button className={`btn ${mode === "simulator" ? "on" : ""}`} onClick={() => { setMode("simulator"); setScanResult(null); setNotice("Simulator mode — sample data + loopback virtual devices only."); }}>🧪 Simulator</button>
+        <button className={`btn ${mode === "real" ? "on" : ""}`} onClick={() => { setMode("real"); setScanResult(null); setNotice(selectedIface ? `Real interface mode: ${interfaceLabel(selectedIface)}. Start scan probes only the selected interface/range, read-only.` : "Real interface mode — no interface detected yet (desktop app required)."); }}>🌐 Real interface</button>
         <button className="btn" onClick={() => setNotice("Watch mode ON (simulator). Real watch/alerts: Slice 2+.")}>👁 Watch mode ON</button>
         <button className="btn" onClick={() => { setOpen(4); setNotice("Compare last session: see session library in Section 4 (simulator data)."); }}>⇄ Compare last session</button>
         <button className={`btn ${fieldMode ? "on" : ""}`} onClick={() => setFieldMode(!fieldMode)}>🤚 Field mode {fieldMode ? "ON" : "OFF"}</button>
         <button className="btn" onClick={() => { setOpen(4); setNotice("PDF evidence export arrives in Slice 5. Preview + filename + signature work now."); }}>📄 Export PDF evidence</button>
       </div>
-      <div className="notice">{notice}</div>
+      <div className="notice">{notice}{scanning && scanProgress ? ` · ${scanProgress}` : ""}</div>
       <div className="small">Locked rule: click one section to expand it, the others close. Capture, watch mode and autosave keep running. Approved features unchanged.</div>
 
       {/* ---------- Section 1 ---------- */}
       <section className={`sec ${open === 1 ? "open" : ""}`}>
-        {sectionHead(1, "Session + Connection Setup", "Identity · technical templates · Ethernet + serial · Safe Apply", "✓ Connected")}
+        {sectionHead(1, "Session + Connection Setup", "Identity · technical templates · IP network + serial · Safe Apply", selectedIface ? `✓ ${selectedIface.kind_label}` : "✓ Connected")}
         {open === 1 && (
           <div className="body">
             <div className="grid3">
@@ -203,7 +402,7 @@ export default function App() {
                 <div className="small">Flows into PDF cover + filename.<br /><span className="mono">{baseName}.pdf</span></div>
               </div>
               <div className="card"><b className="t">Connection templates</b>
-                <div className="small">Ethernet templates</div>
+                <div className="small">IP network templates</div>
                 <div className="chips">{["DHCP", "Static IP", "BACnet/IP", "Modbus TCP"].map((t) => <button key={t} className="chipBtn" onClick={() => applyTemplate(t)}>{t}</button>)}</div>
                 <div className="small">Serial templates</div>
                 <div className="chips">{["Modbus RTU", "BACnet MS/TP", "Raw Hex/ASCII"].map((t) => <button key={t} className="chipBtn" onClick={() => applyTemplate(t)}>{t}</button>)}</div>
@@ -214,17 +413,39 @@ export default function App() {
               </div>
               <div className="card"><b className="t">Safe Apply + Auto-Restore</b>
                 1. Snapshot IP/gateway/DNS/profile<br />2. IP-conflict guard<br />3. Test link → gateway → BACnet Who-Is → Modbus poll<br />4. Auto-restore on session close / one click<br />
-                <div className="small">Admin requested once per session when required. Every change → timeline + PDF. Real apply: Slice 2 (platform layer per OS).</div>
+                <div className="small">Admin requested once per session when required. Every change → timeline + PDF. Platform layer: Windows netsh/PowerShell · macOS networksetup · Linux nmcli. Test = dry-run plan + IP-conflict guard, nothing changed.</div>
+                {safePlan && (
+                  <div className="small">
+                    <b>Dry-run plan ({safePlan.os})</b><br />
+                    {safePlan.conflict_detail}<br />
+                    {safePlan.admin_message}<br />
+                    Apply: {safePlan.apply_steps.map((x) => x.display).join("  ·  ")}<br />
+                    Restore: {safePlan.restore_steps.map((x) => x.display).join("  ·  ")}<br />
+                    Post-apply tests: {safePlan.post_apply_tests.join(" → ")}
+                  </div>
+                )}
                 <div className="chips">
-                  <button className="chipBtn" onClick={() => setNotice("Simulator: connection test passed (sample). Real test: Slice 2.")}>Test connection</button>
-                  <button className="chipBtn" onClick={() => setNotice("Not applied — real IP/profile change arrives in Slice 2 with snapshot + auto-restore.")}>Apply settings</button>
-                  <button className="chipBtn" onClick={() => setNotice("Nothing to restore in simulator mode.")}>Restore previous</button>
+                  <button className="chipBtn" onClick={() => safeApply("plan")}>Test connection (dry-run)</button>
+                  <button className="chipBtn" onClick={() => safeApply("execute")}>Apply settings</button>
+                  <button className="chipBtn" onClick={() => safeApply("restore")}>Restore previous</button>
                 </div>
               </div>
             </div>
             <div className="grid">
-              <div className="card"><b className="t">Ethernet setup</b>
-                <label>Link / interface<input value={eth.iface} onChange={(e) => setEth({ ...eth, iface: e.target.value })} /></label>
+              <div className="card"><b className="t">IP network setup</b>
+                <label>Network interface (auto-detected)
+                  <select value={ifaceKey} onChange={(e) => { const f = interfaces.find((i) => `${i.name}|${i.ipv4 ?? ""}` === e.target.value); if (f) selectInterface(f); }}>
+                    {interfaces.length === 0 && <option value="">No interface detected — desktop app required</option>}
+                    {interfaces.map((i) => (
+                      <option key={`${i.name}|${i.ipv4 ?? ""}`} value={`${i.name}|${i.ipv4 ?? ""}`}>{interfaceLabel(i)}</option>
+                    ))}
+                  </select>
+                </label>
+                {selectedIface?.warning && <div className="small">⚠ {selectedIface.warning}</div>}
+                {selectedIface?.kind === "wifi" && selectedIface.wifi?.unavailable_reason && (
+                  <div className="small">Wi-Fi detail unavailable: {selectedIface.wifi.unavailable_reason}</div>
+                )}
+                <label>Interface / service name<input value={eth.iface} onChange={(e) => setEth({ ...eth, iface: e.target.value })} /></label>
                 <div className="kv"><span>Network profile (Windows)</span><b>
                   <button className={`chipBtn ${eth.profile === "Private" ? "on" : ""}`} onClick={() => setEth({ ...eth, profile: "Private" })}>Private</button>{" "}
                   <button className={`chipBtn ${eth.profile === "Public" ? "on" : ""}`} onClick={() => setEth({ ...eth, profile: "Public" })}>Public</button></b></div>
@@ -265,30 +486,40 @@ export default function App() {
 
       {/* ---------- Section 2 ---------- */}
       <section className={`sec ${open === 2 ? "open" : ""}`}>
-        {sectionHead(2, "Health Index + Topology", "Health/waterfall · visual network map · device buttons · replay", `♥ ${health} ${healthLabel}`)}
+        {sectionHead(2, "Health Index + Topology", "Health/waterfall · visual network map · device buttons · replay", `♥ ${displayHealth} ${displayHealthLabel}`)}
         {open === 2 && (
           <div className="body">
             <div className="chips">
-              <button className="chipBtn" onClick={() => setNotice("Simulator scan refreshed. Real scan: Slice 2.")}>▶ Start scan</button>
+              <button className="chipBtn" disabled={scanning} onClick={startScan}>{scanning ? "⏳ Scanning…" : mode === "simulator" ? "▶ Start simulator scan" : "▶ Start scan"}</button>
               <button className="chipBtn" onClick={() => setNotice("Watch mode ON (simulator).")}>👁 Watch mode ON</button>
               <button className="chipBtn" onClick={() => setOpen(4)}>⇄ Compare last session</button>
-              <span className="small">Last scan {clock.time} · 13 devices · 1,284 frames · simulator</span>
+              <span className="small">{scanResult
+                ? `Last scan ${clock.time} · ${scanResult.devices.length} devices · ${scanResult.alive_hosts}/${scanResult.scanned_hosts} alive · ${(scanResult.duration_ms / 1000).toFixed(1)}s · ${scanResult.simulator ? "SIMULATOR loopback" : scanResult.interface_name} · range ${scanResult.scan_range}`
+                : `Sample topology · 13 devices · 1,284 frames · simulator (Start scan for ${mode === "simulator" ? "loopback simulator discovery" : "real discovery"})`}</span>
             </div>
             <div className="grid">
               <div className="card"><div className="healthBox">
-                <div><div className="score">{health}</div><b>{healthLabel}</b></div>
+                <div><div className="score">{displayHealth}</div><b>{displayHealthLabel}</b></div>
                 <div className="grow">
                   <b className="t">♥ Communication health index</b>
-                  Ethernet / TCP-IP <b>{ethScore}</b><div className="bar"><i style={{ width: `${ethScore}%` }} /></div>
-                  Serial RS-485 <b>{serScore}</b><div className="bar"><i className="amber" style={{ width: `${serScore}%` }} /></div>
-                  <div className="small">Confidence <b>High</b> — 1,284 frames · 13 devices · 18 min capture (simulator)</div>
+                  IP Network <b>{displayIpScore}</b><div className="bar"><i style={{ width: `${displayIpScore}%` }} /></div>
+                  Serial RS-485 <b>{mode === "real" && scanResult ? "—" : serScore}</b><div className="bar"><i className="amber" style={{ width: `${mode === "real" && scanResult ? 0 : serScore}%` }} /></div>
+                  <div className="small">{scanResult
+                    ? `Confidence <b>${scanResult.confidence}</b> — ${scanResult.devices.length} devices · ${scanResult.scanned_hosts} hosts scanned${scanResult.avg_latency_ms != null ? ` · avg latency ${scanResult.avg_latency_ms.toFixed(1)} ms` : ""}${mode === "real" ? " · serial not captured yet (Slice 3)" : " · serial sample"}`
+                    : "Confidence High — 1,284 frames · 13 devices · 18 min capture (simulator)"}</div>
                 </div>
               </div></div>
               <div className="card"><b className="t">Why this score? Deduction waterfall</b>
                 <div className="kv"><span>Start</span><b>100</b></div>
-                {activeFaults.map((f) => <div className="kv" key={f.key}><span>{f.label}</span><b>−{f.deduction}</b></div>)}
-                {activeFaults.length === 0 && <div className="kv"><span>No active faults</span><b>−0</b></div>}
-                <div className="kv"><span>Result</span><b>{health} {healthLabel}</b></div>
+                {scanResult
+                  ? scanResult.deductions.map((d) => (
+                      <div className="kv" key={d.label}><span>{d.label} <span className="small">({d.evidence})</span></span><b>−{d.points}</b></div>
+                    ))
+                  : activeFaults.map((f) => <div className="kv" key={f.key}><span>{f.label}</span><b>−{f.deduction}</b></div>)}
+                {(scanResult ? scanResult.deductions.length === 0 : activeFaults.length === 0) && (
+                  <div className="kv"><span>No deductions</span><b>−0</b></div>
+                )}
+                <div className="kv"><span>Result</span><b>{displayHealth} {displayHealthLabel}</b></div>
               </div>
             </div>
             <div className="card"><b className="t">Health parameters</b>
@@ -308,12 +539,12 @@ export default function App() {
               </div>
             </div>
             <div className="chips">
-              {[["all", "All"], ["problems", "Problems only"], ["ethernet", "Ethernet"], ["serial", "Serial"], ["bacnet", "BACnet/IP"], ["modbus", "Modbus"]].map(([v, l]) => (
+              {[["all", "All"], ["problems", "Problems only"], ["ip", "IP Network"], ["serial", "Serial"], ["bacnet", "BACnet/IP"], ["modbus", "Modbus"]].map(([v, l]) => (
                 <button key={v} className={`chipBtn ${filter === v ? "on" : ""}`} onClick={() => setFilter(v)}>{l}</button>
               ))}
             </div>
             <div className="map">
-              <div className="zone zoneEth"><span>ETHERNET ZONE · BACnet/IP + Modbus TCP</span></div>
+              <div className="zone zoneEth"><span>IP NETWORK{scanResult ? ` · ${scanResult.scan_range}` : ""} · BACnet/IP + Modbus TCP {selectedIface ? `· ${selectedIface.icon} ${selectedIface.kind_label}` : ""}</span></div>
               <div className="zone zoneSer"><span>RS-485 SERIAL BUS · Modbus RTU · LISTEN-ONLY</span></div>
               <svg className="links" viewBox="0 0 1000 360" preserveAspectRatio="none">
                 <line x1="500" y1="105" x2="170" y2="105" stroke="#38bdf8" strokeWidth="3" />
@@ -330,7 +561,10 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <div className="small">Solid = SNMP-confirmed cabling · faded dashed = inferred · red dashed = problem · health colour + score on every device. Click a device. Simulator topology.</div>
+            <div className="small">Solid = SNMP-confirmed cabling · faded dashed = inferred · red dashed = problem · health colour + score on every device · link-type icon per device. Click a device. {scanResult ? (scanResult.simulator ? "Simulator loopback topology + serial sample zone." : "Discovered topology — links inferred until SNMP/LLDP confirms ports.") : "Simulator sample topology."}</div>
+            {scanResult && scanResult.warnings.length > 0 && <div className="small">⚠ {scanResult.warnings.join(" ")}</div>}
+            {simInfo && mode === "simulator" && <div className="small">Loopback simulator running: BACnet/IP UDP {simInfo.bacnet_port} · Modbus TCP {simInfo.modbus_port} · instance {simInfo.bacnet_instance} — {simInfo.label}</div>}
+            {mode === "real" && scanResult && <div className="small">RS-485 zone empty in real mode — serial capture arrives in Slice 3 (listen-only default).</div>}
             <div className="grid">
               <div className="card"><b className="t">{device.name} · health {device.health}</b>
                 {device.detail}
@@ -339,10 +573,23 @@ export default function App() {
                   <button className="chipBtn" disabled={!device.ip} title={device.ip ? "" : "Serial-only device has no IP to ping"} onClick={() => { setPinging(!pinging); if (!pinging) setPingSamples([]); }}>
                     📶 {pinging ? "Stop ping" : "Ping"}
                   </button>
-                  <button className="chipBtn" disabled={!device.web?.length} title={device.web?.length ? "" : "No web service / serial-only"} onClick={() => setWebMsg(`Simulator: would open ${device.web![0].url} in the default browser. Login stays in the browser; NetMap never saves credentials. Timeline event logged.`)}>
+                  <button className="chipBtn" disabled={!device.web?.length} title={device.web?.length ? "" : "No web service / serial-only"} onClick={async () => {
+                    const url = device.web![0].url;
+                    if (scanResult) {
+                      try {
+                        const msg = await invoke<string>("open_web_ui", { url });
+                        setWebMsg(`${msg}. Login stays in the browser; NetMap never saves credentials.`);
+                        logTimeline([`Opened web UI ${url} for ${device.name}`]);
+                      } catch (err) {
+                        setWebMsg(`Could not open ${url}: ${String(err)}`);
+                      }
+                    } else {
+                      setWebMsg(`Simulator: would open ${url} in the default browser. Login stays in the browser; NetMap never saves credentials. Timeline event logged.`);
+                    }
+                  }}>
                     🌐 Open web UI
                   </button>
-                  <button className="chipBtn" onClick={() => setNotice(`Simulator live values for ${device.name}: read-only sample values. Real BACnet/Modbus read: Slice 2–3.`)}>📖 Read live values</button>
+                  <button className="chipBtn" onClick={() => setNotice(scanResult ? `Live values: BACnet identity + Modbus registers shown in device detail (read-only). Continuous value polling: Slice 3–4.` : `Simulator live values for ${device.name}: read-only sample values.`)}>📖 Read live values</button>
                 </div>
                 {!device.ip && <div className="small">Ping disabled: serial-only device, no IP. Open web UI disabled: no web server.</div>}
                 {device.ip && (
@@ -365,8 +612,8 @@ export default function App() {
                 <b>Read live values:</b> strictly read-only BACnet/Modbus, snapshot to PDF.<br />
                 <b>Add note/photo:</b> tagged timestamped note + before/after photos to timeline/PDF.
                 <div className="chips">
-                  <button className="chipBtn" onClick={() => setNotice("IP tools (subnet calculator, rogue DHCP, duplicate IP, free-IP) arrive in Slice 2.")}>IP tools</button>
-                  <button className="chipBtn" onClick={() => setNotice("Switch SNMP/LLDP port mapping arrives in Slice 2 where managed switches support it.")}>Switch SNMP/LLDP</button>
+                  <button className="chipBtn" onClick={() => setNotice(scanResult ? `IP tools: scan range ${scanResult.scan_range} · duplicate-IP + unknown flags in topology/advisor. Subnet calculator/rogue DHCP/free-IP: later slice.` : "IP tools: duplicate-IP + unknown detection run with a real scan. Subnet calculator/rogue DHCP/free-IP: later slice.")}>IP tools</button>
+                  <button className="chipBtn" onClick={() => setNotice("Switch SNMP/LLDP port mapping: later slice where managed switches support it — links stay honestly labelled inferred until then.")}>Switch SNMP/LLDP</button>
                   <button className="chipBtn" onClick={() => setNotice("Watch alerts arrive with real watch mode (Slice 2+).")}>Watch alerts</button>
                 </div>
               </div>
@@ -385,7 +632,7 @@ export default function App() {
         {open === 3 && (
           <div className="body">
             <div className="chips">
-              <button className="chipBtn" onClick={() => setNotice("Simulator capture stopped. Real capture: Slice 2–3; passive Ethernet needs optional Npcap/libpcap.")}>■ Stop capture</button>
+              <button className="chipBtn" onClick={() => setNotice("Simulator capture stopped. Real capture: Slice 2–3; passive IP capture needs optional Npcap/libpcap.")}>■ Stop capture</button>
               {[["all", "All"], ["errors", "Errors only"], ["bacnet", "BACnet/IP"], ["modbus", "Modbus RTU"], ["mstp", "BACnet MS/TP"], ["unknown", "Unknown"]].map(([v, l]) => (
                 <button key={v} className={`chipBtn ${frameFilter === v ? "on" : ""}`} onClick={() => setFrameFilter(v)}>{l}</button>
               ))}
@@ -415,8 +662,11 @@ export default function App() {
                   </span>
                 </label>
               ))}
+              {timelineLog.length > 0 && (
+                <div className="small"><b>Session timeline</b><br />{timelineLog.slice(0, 8).map((t, i) => <span key={i}>{t}<br /></span>)}</div>
+              )}
               <div className="chips">
-                <button className="chipBtn" onClick={() => setNotice("Simulator retest: fixed items re-polled, health updated from fault toggles. Real retest: Slice 4.")}>↻ Retest after fixes</button>
+                <button className="chipBtn" onClick={() => setNotice(scanResult ? "Retest: run Start scan again after fixes to re-poll and update health (targeted retest: Slice 4)." : "Simulator retest: fixed items re-polled, health updated from fault toggles. Real retest: Slice 4.")}>↻ Retest after fixes</button>
                 <button className="chipBtn" onClick={() => setOpen(4)}>Continue to PDF evidence →</button>
               </div>
               <div className="small">Retest re-polls only fixed items and updates health. Clicking evidence jumps to its frame.</div>
@@ -431,8 +681,8 @@ export default function App() {
         {open === 4 && (
           <div className="body">
             <div className="pages">
-              <div className="page"><b>1 · Cover</b>Health {health} {healthLabel}<br />Executive summary<br />{clock.tzLabel}<br />QR hash verify</div>
-              <div className="page"><b>2 · Health</b>Deduction waterfall<br />Topology diagram<br />Ethernet + RS-485</div>
+              <div className="page"><b>1 · Cover</b>Health {displayHealth} {displayHealthLabel}<br />Executive summary<br />{clock.tzLabel}<br />QR hash verify</div>
+              <div className="page"><b>2 · Health</b>Deduction waterfall<br />Topology diagram<br />IP Network + RS-485</div>
               <div className="page"><b>3 · Inventory</b>13 devices<br />IP/MAC/vendor<br />Protocol/model</div>
               <div className="page"><b>4 · Evidence</b>Bookmarked frames ★{bookmarks.size}<br />Advisor checklist<br />{advisorDone}/{advisorItems.length} completed</div>
               <div className="page"><b>5 · Sign-off</b>Auto timeline<br />Engineer signature {signed ? "✓" : "(missing)"}<br />SHA-256 footer</div>
@@ -473,10 +723,10 @@ export default function App() {
               </div>
             </div>
             <div className="card"><b className="t">Session library</b>
-              <div className="kv"><span>Session #003 · {sessionName} · LIVE</span><b>♥{health} · autosaving</b></div>
+              <div className="kv"><span>Session #003 · {sessionName} · LIVE</span><b>♥{displayHealth} · autosaving</b></div>
               <div className="kv"><span>Session #002 · Tower A · OFFLINE</span><b>♥58 · reopen</b></div>
               <div className="kv"><span>Session #001 · Handover baseline · OFFLINE</span><b>♥89 · reopen</b></div>
-              <div className="small">Health trend 89 → 58 → {health} · Compare: new / disappeared / changed / IP-changed · every scan saved, reopen offline, LIVE vs OFFLINE clear. Real session store: Slice 5.</div>
+              <div className="small">Health trend 89 → 58 → {displayHealth} · Compare: new / disappeared / changed / IP-changed · every scan saved, reopen offline, LIVE vs OFFLINE clear. Real session store: Slice 5.</div>
             </div>
           </div>
         )}
@@ -484,7 +734,7 @@ export default function App() {
 
       <footer className="small">
         Safety: serial listen-only passive · live values read-only · no write/command tools in V1 · unmanaged-switch topology inferred, SNMP/LLDP confirms ports ·
-        health is a comparison index, not an absolute standard · simulator/sample data only in Slice 1.
+        health is a comparison index, not an absolute standard · simulator/sample data always labelled; real scans probe only the selected interface/range, read-only.
       </footer>
     </div>
   );

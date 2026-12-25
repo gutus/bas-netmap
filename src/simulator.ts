@@ -1,5 +1,6 @@
-// Simulator/sample data for Slice 1. This is illustrative only and must
-// never be presented as a real site. Real discovery arrives in Slice 2+.
+// Simulator/sample data. Illustrative only — never presented as a real
+// site. Slice 2 adds real IP discovery + loopback simulator responders;
+// this sample set remains for the labelled simulator topology/serial zone.
 
 export type FaultKey = "silentSlave" | "crc" | "vfdException" | "unknown";
 
@@ -7,14 +8,14 @@ export interface FaultDef {
   key: FaultKey;
   label: string;
   deduction: number;
-  scope: "ethernet" | "serial";
+  scope: "ip" | "serial";
 }
 
 export const FAULTS: FaultDef[] = [
   { key: "silentSlave", label: "Slave 9 silent", deduction: 14, scope: "serial" },
   { key: "crc", label: "Chiller CRC errors", deduction: 8, scope: "serial" },
-  { key: "vfdException", label: "VFD exception 02", deduction: 4, scope: "ethernet" },
-  { key: "unknown", label: "Unknown device .77", deduction: 2, scope: "ethernet" },
+  { key: "vfdException", label: "VFD exception 02", deduction: 4, scope: "ip" },
+  { key: "unknown", label: "Unknown device .77", deduction: 2, scope: "ip" },
 ];
 
 export interface Device {
@@ -24,7 +25,7 @@ export interface Device {
   health: number;
   x: number; // percent in map
   y: number;
-  zone: "ethernet" | "serial";
+  zone: "ip" | "serial";
   protocols: string[];
   ip?: string;
   detail: string;
@@ -36,11 +37,11 @@ export interface Device {
 }
 
 export const DEVICES: Device[] = [
-  { id: "switch", name: "BAS Switch", sub: "192.168.1.2", health: 98, x: 50, y: 29, zone: "ethernet", protocols: ["ethernet"], ip: "192.168.1.2", detail: "IP 192.168.1.2 · MAC/vendor discovered (simulator) · SNMP/LLDP capable · confirmed links", web: [{ label: "HTTPS · port 443", url: "https://192.168.1.2/" }], pingBase: 2, pingSpread: 2, pingLoss: 0 },
-  { id: "ahu", name: "AHU-01", sub: "192.168.1.21 · BACnet #2101", health: 96, x: 17, y: 29, zone: "ethernet", protocols: ["ethernet", "bacnet"], ip: "192.168.1.21", detail: "IP 192.168.1.21 · MAC/vendor discovered (simulator) · BACnet instance 2101 · object name/model/firmware · supply temp 12.8 °C", web: [{ label: "HTTPS · port 443", url: "https://192.168.1.21/" }, { label: "HTTP · port 80", url: "http://192.168.1.21/" }], pingBase: 14, pingSpread: 7, pingLoss: 0 },
-  { id: "supervisor", name: "Supervisor", sub: "BACnet #1001", health: 91, x: 83, y: 29, zone: "ethernet", protocols: ["ethernet", "bacnet"], ip: "192.168.1.10", detail: "BACnet instance 1001 · object name/model/firmware discovered (simulator)", web: [{ label: "HTTPS · port 443", url: "https://192.168.1.10/" }], pingBase: 9, pingSpread: 5, pingLoss: 0 },
-  { id: "vfd", name: "VFD Pump-01", sub: "Modbus TCP · exception 02", health: 71, x: 50, y: 52, zone: "ethernet", protocols: ["ethernet", "modbus"], ip: "192.168.1.31", detail: "Modbus TCP · exception 02 on register 40101 (simulator) · live values read-only", web: [{ label: "HTTP · port 80", url: "http://192.168.1.31/" }], pingBase: 38, pingSpread: 55, pingLoss: 0.12, fault: "vfdException" },
-  { id: "unknown", name: "Unknown .77", sub: "192.168.1.77", health: 25, x: 83, y: 52, zone: "ethernet", protocols: ["ethernet"], ip: "192.168.1.77", detail: "IP 192.168.1.77 · identity unknown · no HTTP/HTTPS service detected · check switch port / IP conflict", web: [], pingBase: 80, pingSpread: 90, pingLoss: 0.35, fault: "unknown" },
+  { id: "switch", name: "BAS Switch", sub: "192.168.1.2", health: 98, x: 50, y: 29, zone: "ip", protocols: ["ip"], ip: "192.168.1.2", detail: "IP 192.168.1.2 · MAC/vendor discovered (simulator) · SNMP/LLDP capable · confirmed links", web: [{ label: "HTTPS · port 443", url: "https://192.168.1.2/" }], pingBase: 2, pingSpread: 2, pingLoss: 0 },
+  { id: "ahu", name: "AHU-01", sub: "192.168.1.21 · BACnet #2101", health: 96, x: 17, y: 29, zone: "ip", protocols: ["ip", "bacnet"], ip: "192.168.1.21", detail: "IP 192.168.1.21 · MAC/vendor discovered (simulator) · BACnet instance 2101 · object name/model/firmware · supply temp 12.8 °C", web: [{ label: "HTTPS · port 443", url: "https://192.168.1.21/" }, { label: "HTTP · port 80", url: "http://192.168.1.21/" }], pingBase: 14, pingSpread: 7, pingLoss: 0 },
+  { id: "supervisor", name: "Supervisor", sub: "BACnet #1001", health: 91, x: 83, y: 29, zone: "ip", protocols: ["ip", "bacnet"], ip: "192.168.1.10", detail: "BACnet instance 1001 · object name/model/firmware discovered (simulator)", web: [{ label: "HTTPS · port 443", url: "https://192.168.1.10/" }], pingBase: 9, pingSpread: 5, pingLoss: 0 },
+  { id: "vfd", name: "VFD Pump-01", sub: "Modbus TCP · exception 02", health: 71, x: 50, y: 52, zone: "ip", protocols: ["ip", "modbus"], ip: "192.168.1.31", detail: "Modbus TCP · exception 02 on register 40101 (simulator) · live values read-only", web: [{ label: "HTTP · port 80", url: "http://192.168.1.31/" }], pingBase: 38, pingSpread: 55, pingLoss: 0.12, fault: "vfdException" },
+  { id: "unknown", name: "Unknown .77", sub: "192.168.1.77", health: 25, x: 83, y: 52, zone: "ip", protocols: ["ip"], ip: "192.168.1.77", detail: "IP 192.168.1.77 · identity unknown · no HTTP/HTTPS service detected · check switch port / IP conflict", web: [], pingBase: 80, pingSpread: 90, pingLoss: 0.35, fault: "unknown" },
   { id: "meter", name: "Energy Meter S1", sub: "Modbus RTU", health: 94, x: 13, y: 84, zone: "serial", protocols: ["serial", "modbus"], detail: "Slave 1 · 230.4 V · 12.6 A (simulator) · serial-only, no IP/web server" },
   { id: "vfd2", name: "VFD Slave 2", sub: "Modbus RTU", health: 88, x: 37, y: 84, zone: "serial", protocols: ["serial", "modbus"], detail: "Slave 2 · responding (simulator) · serial-only, no IP/web server" },
   { id: "chiller", name: "Chiller Slave 5", sub: "CRC errors", health: 58, x: 62, y: 84, zone: "serial", protocols: ["serial", "modbus"], detail: "Slave 5 · CRC errors ×3 (simulator) · check termination/shielding · serial-only", fault: "crc" },

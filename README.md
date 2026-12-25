@@ -1,14 +1,25 @@
 # BAS NetMap
 
 A desktop troubleshooting app for Building Automation System (BAS) engineers:
-scan the connected Ethernet + serial network, visualize the topology, score
+scan the connected IP network (any laptop interface) + serial network, visualize the topology, score
 communication health, follow a troubleshooter advisor checklist, and export
 PDF evidence with an auto timeline-based filename.
 
-**Status: Slice 1 — app shell + simulator mode.** The complete approved
-unified design is implemented as the UI shell with clearly labelled
-simulator/sample data and fault injection. Real discovery/capture arrives in
-later slices. Nothing in Slice 1 claims real-device support.
+**Status: Slice 2 — IP network discovery + topology.** Real active-probe
+discovery on any laptop interface (Ethernet, Wi-Fi, USB tethering/cellular,
+VPN, virtual/loopback): interface enumeration with Wi-Fi detail best effort,
+ping sweep, ARP table, MAC OUI vendor, reverse DNS/mDNS best effort, TCP
+80/443/502 probe, HTTP/HTTPS title, BACnet/IP Who-Is + ReadProperty identity
+(object name/model/firmware/vendor), Modbus TCP MEI identification + safe
+register read, duplicate-IP/unknown flags, IP health score + advisor findings
+from scan evidence, real Ping and Open web UI, and the Safe Apply +
+Auto-Restore platform layer (Windows netsh/PowerShell incl. Public/Private,
+macOS networksetup, Linux nmcli; dry-run plan + IP-conflict guard first).
+Loopback simulator responders (virtual BACnet/IP + Modbus TCP) back the
+clearly labelled simulator scan mode and integration tests. Serial capture,
+full health/advisor engine, and PDF/session store arrive in later slices.
+Real-device behaviour is not claimed verified until bench/site hardware
+testing.
 
 ## Approved design (locked)
 
@@ -17,11 +28,11 @@ One single unified design, tidied only into a 4-section accordion
 top-right:
 
 1. **Session + Connection Setup** — identity, technical templates
-   (Ethernet: DHCP / Static IP / BACnet/IP / Modbus TCP; Serial: Modbus RTU /
-   BACnet MS/TP / Raw Hex/ASCII), saved presets, Ethernet + serial setup,
+   (IP network: DHCP / Static IP / BACnet/IP / Modbus TCP; Serial: Modbus RTU /
+   BACnet MS/TP / Raw Hex/ASCII), saved presets, IP network + serial setup,
    Safe Apply + Auto-Restore.
 2. **Health Index + Topology** — health score/waterfall/parameters, real
-   visual Ethernet + RS-485 topology map, device detail with
+   visual IP NETWORK + RS-485 topology map, device detail with
    Ping / Open web UI / Read live values / Add note-photo, replay timeline.
 3. **Capture Frames + Troubleshooter Advisor** — unified frame timeline,
    grouped errors, decode/explain/bookmark, prioritized checklist + retest.
@@ -68,8 +79,8 @@ Per OS notes:
 
 ## Slice roadmap
 
-1. **Shell/UI + simulator mode + repo/CI** ← this slice
-2. Ethernet discovery/topology, Ping/Open web UI real, Safe Apply platform layer
+1. **Shell/UI + simulator mode + repo/CI** (merged, PR #1)
+2. **IP network discovery/topology, Ping/Open web UI real, Safe Apply platform layer** ← this slice
 3. Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode
 4. Health engine + advisor rules + retest
 5. PDF evidence + signature + bundle + session store/compare/trend
@@ -85,10 +96,25 @@ only claimed as verified after real-device testing.
 
 ## Capture driver
 
-Passive Ethernet capture is optional. Active probes and serial capture work
+Passive IP network capture is optional. Active probes and serial capture work
 without a driver. NetMap will detect Npcap (Windows) / libpcap
 (macOS/Linux), enable passive capture when present, and guide install when
 missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
+
+## Slice 2 usage
+
+- **Simulator mode** (default): Start scan starts loopback virtual
+  BACnet/IP + Modbus TCP responders and discovers them — labelled
+  SIMULATOR, never a real site. Sample topology/fault injection remain.
+- **Real interface mode**: pick the laptop interface in Section 1
+  (Ethernet/Wi-Fi/tether/VPN/virtual), confirm the scan range, Start scan.
+  Probes are active and read-only, bounded (max /22 range, bounded
+  concurrency/timeouts), and only touch the selected interface/range.
+  Wi-Fi client isolation and VPN routing limits are warned in-app.
+- **Safe Apply**: Test connection builds a dry-run plan with IP-conflict
+  guard and exact OS commands; Apply asks for confirmation and may need
+  admin/root; Restore returns the snapshot. Auto-restore on session close
+  uses the same restore path.
 
 ## Safety rules
 
@@ -96,5 +122,7 @@ missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
 - Live-value reading is strictly read-only.
 - No write/command tools in V1.
 - Sample/simulator data is illustrative only, never a real site.
+- Scanning only the user-selected interface/range; read-only probes;
+  no credential handling (web UI login stays in the browser).
 - Unmanaged-switch topology is inferred; SNMP/LLDP confirms switch ports.
 - Health score is a comparison index, not an absolute standard.
