@@ -1,4 +1,4 @@
-//! Safe Apply + Auto-Restore platform layer (Slice 2).
+//! Safe Apply + Auto-Restore platform layer ().
 //!
 //! Snapshot → IP-conflict guard → apply → post-apply test → auto-restore.
 //! Command construction is pure and unit-tested per OS (Windows

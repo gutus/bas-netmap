@@ -1,4 +1,4 @@
-// Slice 5 session/evidence types mirroring Rust backend (serde JSON).
+// session/evidence types mirroring Rust backend (serde JSON).
 
 export interface DeviceRecord {
   key: string;

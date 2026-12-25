@@ -1,4 +1,4 @@
-//! Laptop network interface enumeration (Slice 2).
+//! Laptop network interface enumeration ().
 //!
 //! The IP side of BAS NetMap covers ANY laptop interface — Ethernet, Wi-Fi,
 //! USB tethering/cellular, VPN, virtual/loopback — not Ethernet only

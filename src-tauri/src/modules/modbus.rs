@@ -1,4 +1,4 @@
-//! Modbus TCP read-only identification (Slice 2): function 43/14 Read Device
+//! Modbus TCP read-only identification (): function 43/14 Read Device
 //! Identification (MEI) plus a safe FC03 register read. Exceptions are
 //! captured as evidence. No writes, ever.
 
@@ -19,7 +19,7 @@ pub struct ModbusDevice {
     pub model_name: Option<String>,
     pub user_application_name: Option<String>,
     /// First holding registers (40001..) from a safe FC03 read, if answered.
-    pub sample_registers: Vec<u16>,
+    pub registers: Vec<u16>,
     pub exception: Option<String>,
 }
 
@@ -201,7 +201,7 @@ pub fn identify(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ModbusDevi
     // Safe read-only register sample. Retry on a fresh connection: some
     // devices/gateways (and loaded CI runners) drop or delay the second
     // request on a reused socket after MEI, which previously left
-    // sample_registers empty on Windows/macOS while MEI succeeded.
+    // registers empty on Windows/macOS while MEI succeeded.
     for attempt in 0..3 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(60));
@@ -214,7 +214,7 @@ pub fn identify(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ModbusDevi
             Ok(pdu) => match parse_fc03_pdu(&pdu) {
                 Ok(regs) if !regs.is_empty() => {
                     answered = true;
-                    device.sample_registers = regs;
+                    device.registers = regs;
                     break;
                 }
                 Ok(_) => continue, // empty reply: retry fresh
@@ -236,7 +236,42 @@ pub fn identify(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ModbusDevi
     }
 }
 
-/// Build an MEI response frame (simulator + tests).
+/// Probe one unit id read-only (MEI, then FC03). Used by unit scan.
+pub fn identify_unit(ip: Ipv4Addr, port: u16, unit: u8, timeout: Duration) -> Option<ModbusDevice> {
+    let mut stream = connect(ip, port, timeout)?;
+    let mut device = ModbusDevice { ip: ip.to_string(), unit_id: unit, ..Default::default() };
+    match transact(&mut stream, &encode_mei_request(0x4E50, unit)) {
+        Ok(pdu) => match parse_mei_pdu(&pdu) {
+            Ok(objects) => {
+                for (id, value) in objects {
+                    match id {
+                        0x00 => device.vendor_name = Some(value),
+                        0x01 => device.product_code = Some(value),
+                        0x02 => device.revision = Some(value),
+                        0x04 => device.product_name = Some(value),
+                        0x05 => device.model_name = Some(value),
+                        _ => {}
+                    }
+                }
+                return Some(device);
+            }
+            Err(e) => { device.exception = Some(e); return Some(device); }
+        },
+        Err(_) => {}
+    }
+    let mut stream = connect(ip, port, timeout)?;
+    match transact(&mut stream, &encode_fc03_request(0x4E51, unit, 0, 1)) {
+        Ok(pdu) => match parse_fc03_pdu(&pdu) {
+            Ok(regs) if !regs.is_empty() => { device.registers = regs; Some(device) }
+            Ok(_) => None,
+            Err(e) => { device.exception = Some(e); Some(device) }
+        },
+        Err(_) => None,
+    }
+}
+
+/// Build an MEI response frame (tests).
+#[cfg(test)]
 pub fn encode_mei_response(transaction: u16, unit: u8, objects: &[(u8, &str)]) -> Vec<u8> {
     let mut pdu = vec![0x2B, 0x0E, 0x0E, 0x01, 0x81, 0x00, 0x00, objects.len() as u8];
     for (id, value) in objects {
@@ -247,10 +282,12 @@ pub fn encode_mei_response(transaction: u16, unit: u8, objects: &[(u8, &str)]) -
     mbap(transaction, unit, &pdu)
 }
 
+#[cfg(test)]
 pub fn encode_exception_response(transaction: u16, unit: u8, function: u8, code: u8) -> Vec<u8> {
     mbap(transaction, unit, &[function | 0x80, code])
 }
 
+#[cfg(test)]
 pub fn encode_fc03_response(transaction: u16, unit: u8, registers: &[u16]) -> Vec<u8> {
     let mut pdu = vec![0x03, (registers.len() * 2) as u8];
     for reg in registers {

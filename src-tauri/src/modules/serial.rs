@@ -794,14 +794,15 @@ fn pretty_device_name(key: &str) -> String {
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct CaptureConfig {
-    pub source: String, // "simulator" or port name
+    pub source: String, // serial port name
     pub protocol: String, // auto | modbus | mstp | raw
     pub baud: u32,
     pub format: String, // 8N1 etc
     pub range: String,  // "1–32"
     pub mode: String,   // listen-only | active-read
     pub utc_offset_min: i32,
-    pub faults: Vec<String>, // silentSlave crc vfdException unknown
+    #[serde(default)]
+    pub faults: Vec<String>, // test-only fault injection
 }
 
 pub fn parse_format(format: &str) -> (u8, char, u8) {
@@ -843,6 +844,7 @@ pub fn modbus_read_request(slave: u8, fc: u8, addr: u16, qty: u16) -> Vec<u8> {
     f
 }
 
+#[cfg(test)]
 fn modbus_response(slave: u8, fc: u8, regs: &[u16]) -> Vec<u8> {
     let mut f = vec![slave, fc, (regs.len() * 2) as u8];
     for r in regs {
@@ -852,6 +854,7 @@ fn modbus_response(slave: u8, fc: u8, regs: &[u16]) -> Vec<u8> {
     f
 }
 
+#[cfg(test)]
 fn modbus_exception(slave: u8, fc: u8, code: u8) -> Vec<u8> {
     let mut f = vec![slave, fc | 0x80, code];
     f.extend_from_slice(&modbus_crc16(&f).to_le_bytes());
@@ -860,6 +863,7 @@ fn modbus_exception(slave: u8, fc: u8, code: u8) -> Vec<u8> {
 
 /// One simulator cycle: raw wire frames (plus timeout marker frames)
 /// fed through the same decoder as real capture. `cycle` varies values.
+#[cfg(test)]
 pub fn simulator_cycle(config: &CaptureConfig, cycle: u64) -> Vec<(Vec<u8>, Option<String>)> {
     let faults = &config.faults;
     let has = |k: &str| faults.iter().any(|f| f == k);
@@ -982,49 +986,12 @@ pub fn start_capture(config: CaptureConfig, sink: FrameSink) -> Result<CaptureHa
     let stop = Arc::new(AtomicBool::new(false));
     let frames: Arc<Mutex<Vec<FrameRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let started = Instant::now();
-    let label = if config.source == "simulator" {
-        format!(
-            "SIMULATOR virtual serial bus · {} · {} baud {} · {}",
-            config.protocol, config.baud, config.format, config.mode
-        )
-    } else {
-        format!(
-            "{} · {} baud {} · {}",
-            config.source, config.baud, config.format, config.mode
-        )
-    };
+    if config.source.is_empty() || config.source == "simulator" {
+        return Err("Select a real serial port first".into());
+    }
+    let label = format!("{} · {} baud {} · {}", config.source, config.baud, config.format, config.mode);
+    {
 
-    if config.source == "simulator" {
-        let stop2 = stop.clone();
-        let frames2 = frames.clone();
-        let cfg = config.clone();
-        let label2 = label.clone();
-        std::thread::spawn(move || {
-            let mut id = 0u64;
-            let mut cycle = 0u64;
-            while !stop2.load(Ordering::Relaxed) {
-                for (bytes, marker) in simulator_cycle(&cfg, cycle) {
-                    if stop2.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    id += 1;
-                    let frame = make_frame(id, bytes, marker.as_deref(), &cfg, "simulator");
-                    let stats = {
-                        let mut g = frames2.lock().unwrap();
-                        g.push(frame.clone());
-                        if g.len() > 5000 {
-                            g.drain(..1000);
-                        }
-                        stats_for(&g, &cfg, true, &label2, started)
-                    };
-                    sink(frame, stats);
-                    std::thread::sleep(Duration::from_millis(160));
-                }
-                cycle += 1;
-                std::thread::sleep(Duration::from_millis(500));
-            }
-        });
-    } else {
         // Real port. Listen-only: we never write. Active-read: FC3 polls /
         // MS/TP Who-Is only.
         let (data_bits, parity, stop_bits) = parse_format(&config.format);

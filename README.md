@@ -5,54 +5,20 @@ scan the connected IP network (any laptop interface) + serial network, visualize
 communication health, follow a troubleshooter advisor checklist, and export
 PDF evidence with an auto timeline-based filename.
 
-**Status: v0.1.0 — Slice 6 packaging + capture driver** (on top of Slice 5 PDF evidence + sessions,
-Slice 4 health + advisor, Slice 3 serial capture and Slice 2 IP discovery). See `CHANGELOG.md`. Rust health engine: overall 0–100 + IP Network /
-Serial subscores, confidence from frames/devices/duration, deduction
-waterfall with evidence refs, parameters (response avg/p95, jitter, loss,
-CRC/framing, timeouts, exceptions, bus/network load, availability, Wi-Fi
-signal, MS/TP token rotation), per-device health worst-first. Weights:
-silent serial 14 · duplicate IP 10/device · CRC 5+count (cap 12) · bus load
->75% 8 · weak Wi-Fi 8 · latency >100 ms 8 · unknown 2/device (full table in
-`health.rs`). The score is a weighted heuristic index for before/after
-comparison, not an absolute standard — disclaimer shown in UI. Advisor:
-evidence rules Critical→Low with exact checks, evidence frame/device jump,
-tick-off persisted in session state, estimated gain, targeted retest of
-ticked items only. Watch mode with interval, offline/error-spike alerts,
-health trend. Read live values read-only (BACnet present-value/units,
-Modbus TCP/RTU FC03/FC04 scaling/units, auto-refresh, evidence snapshots;
-write functions rejected). IP tools: subnet calculator, duplicate-IP
-finder, free-IP suggestion (verify before assigning), rogue-DHCP best
-effort with honest limits. SNMP v2c read-only sysName/ifTable/LLDP-MIB with
-community input; simulator virtual SNMP switch + BACnet present-value
-responders, labelled SIMULATOR. Serial port enumeration (COMx / /dev/tty.usbserial /
-/dev/ttyUSB, USB VID/PID/manufacturer/product, RS485/RS232 adapter guess),
-listen-only passive capture that never transmits, active-read polling
-(Modbus FC3 / BACnet MS/TP Who-Is only — no write functions), inter-frame
-gap framing, Modbus RTU + BACnet MS/TP + raw hex/ASCII decoders with
-plain-language explanations, unified IP + serial frame timeline with
-grouped errors/bookmarks, RS-485 topology nodes + serial health/advisor
-from capture evidence, virtual serial bus simulator (meter/VFD/chiller/
-silent slave, CRC/exception faults) through the same pipeline, and basic
-.pcapng export (LINKTYPE_USER0) to Downloads. Dependency: serialport
-4.10.1 (latest stable checked 2026-12-25, default-features off so Linux
-needs no libudev). Real active-probe
-discovery on any laptop interface (Ethernet, Wi-Fi, USB tethering/cellular,
-VPN, virtual/loopback): interface enumeration with Wi-Fi detail best effort,
-ping sweep, ARP table, MAC OUI vendor, reverse DNS/mDNS best effort, TCP
-80/443/502 probe, HTTP/HTTPS title, BACnet/IP Who-Is + ReadProperty identity
-(object name/model/firmware/vendor), Modbus TCP MEI identification + safe
-register read, duplicate-IP/unknown flags, IP health score + advisor findings
-from scan evidence, real Ping and Open web UI, and the Safe Apply +
-Auto-Restore platform layer (Windows netsh/PowerShell incl. Public/Private,
-macOS networksetup, Linux nmcli; dry-run plan + IP-conflict guard first).
-Loopback simulator responders (virtual BACnet/IP + Modbus TCP) back the
-clearly labelled simulator scan mode and integration tests. 
-Real-device behaviour is not claimed verified until bench/site hardware
-testing.
+**Status: v0.2.0 — professional troubleshooter.** Blank initial state:
+no simulator, sample data or development jargon in the shipped app
+(test responders compile only under `cfg(test)`). Auto-detected
+Star/Ring/Bus/Tree topology with draggable balloons, producer from MAC
+via the bundled offline IEEE MA-L OUI database (40,787 prefixes,
+retrieved 2026-12-25; see `scripts/generate-oui.py`), contextual
+device actions, troubleshooter tools (duplicate IP, rogue DHCP, free-IP
+finder, BACnet discovery, Modbus unit scan, gateway/DNS, SNMP/LLDP),
+expected-protocol advisor, concise capture (observations vs errors),
+notes/photos above the sign pad, drag-only signature capture.
 
 ## Approved design (locked)
 
-One single unified design, tidied only into a 4-section accordion
+One approved design, tidied only into a 4-section accordion
 (one section open at a time), persistent header with device-local clock fixed
 top-right:
 

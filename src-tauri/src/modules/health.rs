@@ -66,7 +66,16 @@ pub struct Evidence {
     /// Advisor item ids confirmed fixed by retest; their deductions drop.
     #[serde(default)]
     pub resolved_ids: Vec<String>,
-    pub simulator: bool,
+    /// Protocols the engineer expects on this network (default none).
+    /// Absence is only a finding for an expected protocol.
+    #[serde(default)]
+    pub expected_protocols: Vec<String>,
+    #[serde(default)]
+    pub dhcp_servers: Vec<String>,
+    #[serde(default)]
+    pub gateway_ok: Option<bool>,
+    #[serde(default)]
+    pub dns_ok: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -222,19 +231,15 @@ pub fn compute_health(ev: &Evidence) -> HealthReport {
         .iter()
         .filter(|d| d.flags.iter().any(|f| f == "unknown"))
         .collect();
-    for d in unknown.iter().take(6) {
+    if !unknown.is_empty() {
         push(
             Deduction {
-                id: format!("unknown-{}", d.ip),
+                id: "unknown-devices".into(),
                 scope: "ip".into(),
-                label: format!("Unknown device {}", d.ip),
-                points: 2,
-                evidence: format!(
-                    "{} alive, no BACnet/Modbus/web identity{}",
-                    d.ip,
-                    d.mac.as_ref().map(|m| format!(" · MAC {m}")).unwrap_or_default()
-                ),
-                evidence_ref: format!("ip-unknown-{}", d.ip),
+                label: format!("{} device(s) not yet identified", unknown.len()),
+                points: (2 * unknown.len() as u32).min(12),
+                evidence: unknown.iter().map(|d| d.ip.as_str()).collect::<Vec<_>>().join(", "),
+                evidence_ref: "unknown-devices".into(),
             },
             &mut deductions,
         );
@@ -285,7 +290,7 @@ pub fn compute_health(ev: &Evidence) -> HealthReport {
     }
     // BACnet no-response: IP devices found but none BACnet (and not simulator loopback-only modbus).
     let has_bacnet = ev.ip_devices.iter().any(|d| d.bacnet_instance.is_some());
-    if !ev.ip_devices.is_empty() && !has_bacnet && ev.interface_kind != "loopback" {
+    if ev.expected_protocols.iter().any(|p| p == "bacnet-ip") && !ev.ip_devices.is_empty() && !has_bacnet {
         push(
             Deduction {
                 id: "bacnet-no-response".into(),
@@ -300,6 +305,19 @@ pub fn compute_health(ev: &Evidence) -> HealthReport {
             },
             &mut deductions,
         );
+    }
+    if ev.dhcp_servers.len() > 1 {
+        push(Deduction { id: "rogue-dhcp".into(), scope: "ip".into(), label: "Multiple DHCP servers answering".into(), points: 8, evidence: ev.dhcp_servers.join(", "), evidence_ref: "dhcp".into() }, &mut deductions);
+    }
+    if ev.gateway_ok == Some(false) {
+        push(Deduction { id: "gateway-unreachable".into(), scope: "ip".into(), label: "Gateway unreachable".into(), points: 8, evidence: format!("gateway {} did not answer", ev.gateway.clone().unwrap_or_default()), evidence_ref: "gateway".into() }, &mut deductions);
+    }
+    if ev.dns_ok == Some(false) {
+        push(Deduction { id: "dns-failure".into(), scope: "ip".into(), label: "DNS resolution failing".into(), points: 4, evidence: "Name resolution test failed".into(), evidence_ref: "dns".into() }, &mut deductions);
+    }
+    let stale: Vec<&IpDeviceEvidence> = ev.ip_devices.iter().filter(|d| d.flags.iter().any(|f| f == "stale" || f == "offline")).collect();
+    if !stale.is_empty() {
+        push(Deduction { id: "stale-devices".into(), scope: "ip".into(), label: format!("{} stale/offline device(s)", stale.len()), points: (3 * stale.len() as u32).min(12), evidence: stale.iter().map(|d| d.ip.as_str()).collect::<Vec<_>>().join(", "), evidence_ref: "stale".into() }, &mut deductions);
     }
     let icmp_blocked: Vec<&IpDeviceEvidence> = ev
         .ip_devices
@@ -564,6 +582,25 @@ mod tests {
     fn confidence_scales() {
         assert_eq!(confidence(0, 0, 0.0).0, "Low");
         assert_eq!(confidence(2000, 20, 600.0).0, "High");
+    }
+
+    #[test]
+    fn no_bacnet_advice_unless_expected() {
+        let mut ev = sample_evidence();
+        ev.ip_devices[0].bacnet_instance = None;
+        assert!(!compute_health(&ev).deductions.iter().any(|d| d.id == "bacnet-no-response"));
+        ev.expected_protocols = vec!["bacnet-ip".into()];
+        assert!(compute_health(&ev).deductions.iter().any(|d| d.id == "bacnet-no-response"));
+    }
+
+    #[test]
+    fn unknown_devices_grouped_one_deduction() {
+        let mut ev = sample_evidence();
+        for i in 0..4 {
+            ev.ip_devices.push(IpDeviceEvidence { ip: format!("192.168.1.{}", 80 + i), flags: vec!["unknown".into()], ..Default::default() });
+        }
+        let r = compute_health(&ev);
+        assert_eq!(r.deductions.iter().filter(|d| d.id == "unknown-devices").count(), 1);
     }
 
     #[test]

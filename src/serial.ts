@@ -1,4 +1,4 @@
-// Slice 3 serial types mirroring the Rust backend (serde JSON).
+// Serial types mirroring the Rust backend (serde JSON).
 
 import type { ScanResult } from "./discovery";
 
@@ -87,7 +87,7 @@ export function groupFrames(frames: FrameRecord[]): DisplayFrame[] {
     .sort((a, b) => b.last_ms - a.last_ms);
 }
 
-/** Discovery evidence as IP frames in the unified timeline (Slice 2 scan
+/** Discovery evidence as IP frames in the combined timeline (scan
  * results: BACnet I-Am, Modbus TCP identity, unknown/ARP flags). */
 export function ipFramesFromScan(scan: ScanResult, utcOffsetMin: number): FrameRecord[] {
   const now = Date.now();
@@ -121,7 +121,7 @@ export function ipFramesFromScan(scan: ScanResult, utcOffsetMin: number): FrameR
         summary: `${d.name} · unit ${d.modbus.unit_id}${d.modbus.exception ? ` · ${d.modbus.exception}` : " · identified"}`,
         error: !!d.modbus.exception,
         group_key: `ip-modbus-${d.ip}`,
-        decode: `Modbus TCP MEI identification · ${d.ip}:502 · ${d.modbus.vendor_name ?? "vendor unknown"}${d.modbus.product_code ? ` · ${d.modbus.product_code}` : ""}${d.modbus.sample_registers.length ? ` · 40001..=${d.modbus.sample_registers.join(",")}` : ""}`,
+        decode: `Modbus TCP MEI identification · ${d.ip}:502 · ${d.modbus.vendor_name ?? "vendor unknown"}${d.modbus.product_code ? ` · ${d.modbus.product_code}` : ""}${d.modbus.registers.length ? ` · registers ${d.modbus.registers.join(",")}` : ""}`,
         hex: "00 01 00 00 .. (MBAP + FC43 MEI, read-only)",
         explain: d.modbus.exception
           ? "What happened: Modbus device returned an exception. What it means: register/function not supported. What to check: vendor register map and offset."
@@ -134,15 +134,16 @@ export function ipFramesFromScan(scan: ScanResult, utcOffsetMin: number): FrameR
         ts_utc_ms: now - (scan.devices.length - i) * 800,
         utc_offset_min: utcOffsetMin,
         source: "ip",
-        protocol: "Unknown / ARP",
-        filter: "unknown",
-        summary: `${d.ip} ${d.flags.includes("duplicate-ip") ? "DUPLICATE IP" : "identity unknown"}`,
-        error: true,
+        protocol: "ARP",
+        filter: "arp",
+        summary: `${d.ip} ${d.flags.includes("duplicate-ip") ? "DUPLICATE IP" : "device alive · identity not yet confirmed"}`,
+        error: d.flags.includes("duplicate-ip"),
         group_key: `ip-unknown-${d.ip}`,
-        decode: `ARP/host alive · ${d.ip}${d.mac ? ` · MAC ${d.mac}` : ""}${d.vendor ? ` · ${d.vendor}` : " · vendor unknown"} · no BACnet/Modbus/web identity`,
+        decode: `ARP/host alive · ${d.ip}${d.mac ? ` · MAC ${d.mac}` : ""}${d.vendor ? ` · producer ${d.vendor}` : " · producer not confirmed"}`,
         hex: "FF FF FF FF FF FF .. 08 06 ..",
-        explain:
-          "What happened: unidentified device on the BAS network. What it means: rogue/unknown equipment or IP conflict. What to check: switch-port trace, IP conflict, disconnect test in a safe window.",
+        explain: d.flags.includes("duplicate-ip")
+          ? "What happened: two MAC addresses answer one IP. What it means: address conflict. What to check: identify both devices, re-address one, rescan."
+          : "Observation: device is alive; identity not yet confirmed. Confirm owner/purpose or mark known.",
       });
     }
   });
