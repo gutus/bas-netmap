@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use super::bacnet;
 use super::modbus;
+use super::tools;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SimulatorInfo {
@@ -20,6 +21,7 @@ pub struct SimulatorInfo {
     pub bacnet_port: Option<u16>,
     pub modbus_port: Option<u16>,
     pub bacnet_instance: u32,
+    pub snmp_port: Option<u16>,
     pub scan_range: String,
 }
 
@@ -28,6 +30,7 @@ pub struct Simulator {
     pub bacnet_port: u16,
     pub modbus_port: u16,
     pub bacnet_instance: u32,
+    pub snmp_port: u16,
 }
 
 impl Simulator {
@@ -133,11 +136,33 @@ impl Simulator {
             });
         }
 
+        // --- Virtual SNMP switch (UDP, Slice 4) ---
+        let snmp_socket = UdpSocket::bind("127.0.0.1:0")?;
+        let snmp_port = snmp_socket.local_addr()?.port();
+        snmp_socket.set_read_timeout(Some(Duration::from_millis(200)))?;
+        {
+            let stop = stop.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while !stop.load(Ordering::Relaxed) {
+                    match snmp_socket.recv_from(&mut buf) {
+                        Ok((n, from)) => {
+                            if let Some(reply) = snmp_reply(&buf[..n]) {
+                                let _ = snmp_socket.send_to(&reply, from);
+                            }
+                        }
+                        Err(_) => continue,
+                    }
+                }
+            });
+        }
+
         Ok(Simulator {
             stop,
             bacnet_port,
             modbus_port,
             bacnet_instance,
+            snmp_port,
         })
     }
 
@@ -148,6 +173,7 @@ impl Simulator {
             bacnet_port: Some(self.bacnet_port),
             modbus_port: Some(self.modbus_port),
             bacnet_instance: self.bacnet_instance,
+            snmp_port: Some(self.snmp_port),
             scan_range: "127.0.0.1/32".into(),
         }
     }
@@ -192,8 +218,37 @@ fn bacnet_reply(packet: &[u8], bacnet_instance: u32) -> Option<Vec<u8>> {
         // Confirmed ReadProperty
         let invoke_id = apdu[2];
         let property_id = parse_property_id(apdu).unwrap_or(77);
+        let (object_type, object_instance) = parse_object_id(apdu).unwrap_or((8, bacnet_instance));
+        // Slice 4 live values: present-value REAL + units enumerated.
+        if property_id == 85 {
+            let value = if object_type == 0 { 12.8 } else { 21.5 };
+            return Some(bacnet::encode_read_property_real_response(
+                object_type,
+                object_instance,
+                property_id,
+                invoke_id,
+                value,
+            ));
+        }
+        if property_id == 117 {
+            // units = degrees Celsius (62), enumerated response via REAL
+            // encoder shape is wrong; use string-free enumerated builder.
+            return Some(encode_enumerated_response(
+                object_type,
+                object_instance,
+                property_id,
+                invoke_id,
+                62,
+            ));
+        }
         let value = match property_id {
-            77 => "AHU-01 Controller (SIMULATOR)",
+            77 => {
+                if object_type == 0 {
+                    "Supply Air Temp (SIMULATOR)"
+                } else {
+                    "AHU-01 Controller (SIMULATOR)"
+                }
+            }
             70 => "SIM-AHU-CTRL-01",
             44 => "sim-1.0.0",
             121 => "Simulator Controls",
@@ -207,6 +262,132 @@ fn bacnet_reply(packet: &[u8], bacnet_instance: u32) -> Option<Vec<u8>> {
         ));
     }
     None
+}
+
+fn parse_object_id(apdu: &[u8]) -> Option<(u32, u32)> {
+    // apdu: 00 05 invoke 0C 0C oid(4)
+    if apdu.len() < 9 || apdu[4] != 0x0C {
+        return None;
+    }
+    let oid = u32::from_be_bytes([apdu[5], apdu[6], apdu[7], apdu[8]]);
+    Some((oid >> 22, oid & 0x3F_FFFF))
+}
+
+fn encode_enumerated_response(
+    object_type: u32,
+    instance: u32,
+    property_id: u32,
+    invoke_id: u8,
+    value: u32,
+) -> Vec<u8> {
+    let oid: u32 = (object_type << 22) | (instance & 0x3F_FFFF);
+    let mut apdu = vec![0x30, invoke_id, 0x0C, 0x0C];
+    apdu.extend_from_slice(&oid.to_be_bytes());
+    apdu.push(0x19);
+    apdu.push(property_id as u8);
+    apdu.push(0x3E);
+    apdu.push(0x91); // application tag 9 enumerated, len 1
+    apdu.push(value as u8);
+    apdu.push(0x3F);
+    let mut packet = vec![0x81, 0x0A, 0x00, 0x00, 0x01, 0x00];
+    packet.extend_from_slice(&apdu);
+    let len = packet.len() as u16;
+    packet[2..4].copy_from_slice(&len.to_be_bytes());
+    packet
+}
+
+/// Simulator SNMP switch: sysName/sysDescr/ifNumber + ifDescr walk +
+/// one LLDP neighbor. Community must match "public" (read-only).
+fn snmp_reply(packet: &[u8]) -> Option<Vec<u8>> {
+    // Reuse response parser shape check via request parse: extract OIDs by
+    // scanning for known prefixes is fragile; instead decode with tools
+    // request encoder inverse — simple BER walk here.
+    let vars = parse_snmp_request_oids(packet)?;
+    let (pdu_type, oids) = vars;
+    let table: &[(&str, &str)] = &[
+        ("1.3.6.1.2.1.1.1.0", "SIMULATOR BAS switch (NetMap virtual)"),
+        ("1.3.6.1.2.1.1.5.0", "BAS-SWITCH-01-SIM"),
+        ("1.3.6.1.2.1.2.1.0", "4"),
+        ("1.3.6.1.2.1.2.2.1.2.1", "Gi1/0/1"),
+        ("1.3.6.1.2.1.2.2.1.2.2", "Gi1/0/2"),
+        ("1.3.6.1.2.1.2.2.1.2.3", "Gi1/0/3"),
+        ("1.3.6.1.2.1.2.2.1.2.4", "Gi1/0/4"),
+        ("1.0.8802.1.1.2.1.4.1.1.9.0.1.1", "AHU-01-SIM"),
+    ];
+    let mut out: Vec<(&str, &str)> = Vec::new();
+    for oid in &oids {
+        if pdu_type == 0xA1 {
+            // GetNext: first table entry strictly after oid (lexicographic
+            // on numeric parts).
+            let next = table
+                .iter()
+                .filter(|(k, _)| oid_cmp(k, oid) == std::cmp::Ordering::Greater)
+                .min_by(|a, b| oid_cmp(a.0, b.0));
+            match next {
+                Some((k, v)) => out.push((k, v)),
+                None => out.push(("1.3.6.1.2.1.1.5.0", "NULL")),
+            }
+        } else {
+            match table.iter().find(|(k, _)| k == oid) {
+                Some((k, v)) => out.push((k, v)),
+                None => out.push((oid.as_str(), "NULL")),
+            }
+        }
+    }
+    Some(tools::encode_snmp_response("public", 0x4E4D, &out))
+}
+
+fn oid_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let pa: Vec<u32> = a.split('.').filter_map(|p| p.parse().ok()).collect();
+    let pb: Vec<u32> = b.split('.').filter_map(|p| p.parse().ok()).collect();
+    pa.cmp(&pb)
+}
+
+fn parse_snmp_request_oids(packet: &[u8]) -> Option<(u8, Vec<String>)> {
+    // Minimal BER walk: SEQ { version, community, PDU { id, err, idx, SEQ { SEQ { OID, NULL } } } }
+    fn tlv(data: &[u8], offset: usize) -> Option<(u8, usize, usize)> {
+        let tag = *data.get(offset)?;
+        let first = *data.get(offset + 1)? as usize;
+        let (len, header) = if first & 0x80 == 0 {
+            (first, 2)
+        } else {
+            let n = first & 0x7F;
+            if n == 0 || n > 2 {
+                return None;
+            }
+            let mut len = 0usize;
+            for i in 0..n {
+                len = (len << 8) | *data.get(offset + 2 + i)? as usize;
+            }
+            (len, 2 + n)
+        };
+        Some((tag, offset + header, offset + header + len))
+    }
+    let (_, start, _) = tlv(packet, 0)?;
+    let mut i = start;
+    let (_, _, e) = tlv(packet, i)?;
+    i = e; // version
+    let (_, cs, ce) = tlv(packet, i)?;
+    if &packet[cs..ce] != b"public" {
+        return None;
+    }
+    i = ce;
+    let (pdu_type, pdu_start, _) = tlv(packet, i)?;
+    let mut j = pdu_start;
+    for _ in 0..3 {
+        let (_, _, e) = tlv(packet, j)?;
+        j = e;
+    }
+    let (_, list_start, list_end) = tlv(packet, j)?;
+    let mut oids = Vec::new();
+    let mut k = list_start;
+    while k < list_end {
+        let (_, vb_start, vb_end) = tlv(packet, k)?;
+        let (_, oid_start, oid_end) = tlv(packet, vb_start)?;
+        oids.push(tools::decode_oid(&packet[oid_start..oid_end]));
+        k = vb_end;
+    }
+    Some((pdu_type, oids))
 }
 
 fn rebind_udp(port: u16) -> UdpSocket {

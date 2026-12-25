@@ -1166,6 +1166,117 @@ impl CaptureHandle {
     }
 }
 
+
+/// One active-read Modbus RTU poll (FC03/FC04 only — transmits a read
+/// request; UI confirms first, listen-only capture never calls this).
+pub fn modbus_rtu_read(
+    port_name: &str,
+    baud: u32,
+    format: &str,
+    slave: u8,
+    function: u8,
+    address: u16,
+    quantity: u16,
+    timeout: Duration,
+) -> Result<Vec<u16>, String> {
+    if function != 3 && function != 4 {
+        return Err("Read-only: only FC03/FC04 allowed".into());
+    }
+    let (data_bits, parity, stop_bits) = parse_format(format);
+    let mut port = serialport::new(port_name, baud)
+        .data_bits(match data_bits {
+            5 => serialport::DataBits::Five,
+            6 => serialport::DataBits::Six,
+            7 => serialport::DataBits::Seven,
+            _ => serialport::DataBits::Eight,
+        })
+        .parity(match parity {
+            'E' => serialport::Parity::Even,
+            'O' => serialport::Parity::Odd,
+            _ => serialport::Parity::None,
+        })
+        .stop_bits(if stop_bits == 2 {
+            serialport::StopBits::Two
+        } else {
+            serialport::StopBits::One
+        })
+        .flow_control(serialport::FlowControl::None)
+        .timeout(Duration::from_millis(20))
+        .open()
+        .map_err(|e| format!("Could not open {port_name}: {e}"))?;
+    let request = modbus_read_request(slave, function, address, quantity);
+    port.write_all(&request).map_err(|e| e.to_string())?;
+    let _ = port.flush();
+    let deadline = Instant::now() + timeout;
+    let mut framer = Framer::new(baud, bits_per_char(format));
+    let t0 = Instant::now();
+    let mut buf = [0u8; 512];
+    while Instant::now() < deadline {
+        match port.read(&mut buf) {
+            Ok(n) if n > 0 => {
+                let now_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                for raw in framer.push(&buf[..n], now_ms) {
+                    if raw.first() == Some(&slave) {
+                        return parse_rtu_registers(&raw, function);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        let now_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        for raw in framer.flush_if_idle(now_ms) {
+            if raw.first() == Some(&slave) {
+                return parse_rtu_registers(&raw, function);
+            }
+        }
+    }
+    Err(format!("Slave {slave} timeout — no RTU response"))
+}
+
+pub fn parse_rtu_registers(frame: &[u8], function: u8) -> Result<Vec<u16>, String> {
+    if frame.len() < 5 {
+        return Err("RTU frame too short".into());
+    }
+    let (data, crc_bytes) = frame.split_at(frame.len() - 2);
+    let expected = u16::from_le_bytes([crc_bytes[0], crc_bytes[1]]);
+    if modbus_crc16(data) != expected {
+        return Err("RTU CRC error in response".into());
+    }
+    if data[1] == function | 0x80 {
+        let code = data.get(2).copied().unwrap_or(0);
+        return Err(format!("Modbus exception {:02}", code));
+    }
+    if data[1] != function {
+        return Err("Unexpected RTU function in response".into());
+    }
+    let byte_count = data[2] as usize;
+    let mut regs = Vec::new();
+    let mut i = 3;
+    while i + 1 < 3 + byte_count && i + 1 < data.len() {
+        regs.push(u16::from_be_bytes([data[i], data[i + 1]]));
+        i += 2;
+    }
+    Ok(regs)
+}
+
+#[cfg(test)]
+mod rtu_read_tests {
+    use super::*;
+
+    #[test]
+    fn parse_rtu_response_and_crc() {
+        let frame = modbus_response(1, 3, &[2304, 126]);
+        assert_eq!(parse_rtu_registers(&frame, 3).unwrap(), vec![2304, 126]);
+        let mut bad = frame.clone();
+        bad[3] ^= 0xFF;
+        assert!(parse_rtu_registers(&bad, 3).is_err());
+        let exc = modbus_exception(2, 3, 2);
+        assert!(parse_rtu_registers(&exc, 3).unwrap_err().contains("exception 02"));
+    }
+}
+
 // ---------------------------------------------------------------- pcapng
 
 /// Basic pcapng: Section Header + Interface Description (LINKTYPE_USER0

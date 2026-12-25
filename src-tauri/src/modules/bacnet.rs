@@ -163,7 +163,21 @@ pub fn parse_i_am_packet(packet: &[u8], source_ip: Ipv4Addr) -> Option<BacnetDev
 /// Property ids: object-name 77, model-name 70, firmware-revision 44,
 /// vendor-name 121, vendor-identifier 120.
 pub fn encode_read_property(instance: u32, property_id: u32, invoke_id: u8) -> Vec<u8> {
-    let oid: u32 = (8 << 22) | (instance & 0x3F_FFFF);
+    encode_read_property_object(8, instance, property_id, invoke_id)
+}
+
+/// ReadProperty for any object (Slice 4 live values, read-only).
+/// Object types: analog-input 0, analog-output 1, analog-value 2,
+/// binary-input 3, binary-output 4, binary-value 5, device 8,
+/// multi-state-input 13, multi-state-value 19. Property present-value 85,
+/// units 117, object-name 77, status-flags 111.
+pub fn encode_read_property_object(
+    object_type: u32,
+    instance: u32,
+    property_id: u32,
+    invoke_id: u8,
+) -> Vec<u8> {
+    let oid: u32 = (object_type << 22) | (instance & 0x3F_FFFF);
     let mut apdu = vec![
         0x00, // confirmed request, no segmentation, max APDU 1476 (0x05 in low bits set below)
         0x05, // max segments / max APDU: 1476
@@ -458,6 +472,204 @@ pub fn encode_read_property_string_response(
     let len = packet.len() as u16;
     packet[2..4].copy_from_slice(&len.to_be_bytes());
     packet
+}
+
+/// Parsed BACnet application value (Slice 4 live values).
+#[derive(Debug, Clone, PartialEq)]
+pub enum BacnetValue {
+    Real(f32),
+    Unsigned(u32),
+    Signed(i32),
+    Enumerated(u32),
+    Boolean(bool),
+    Text(String),
+}
+
+impl BacnetValue {
+    pub fn display(&self) -> String {
+        match self {
+            BacnetValue::Real(v) => format!("{v:.2}"),
+            BacnetValue::Unsigned(v) => v.to_string(),
+            BacnetValue::Signed(v) => v.to_string(),
+            BacnetValue::Enumerated(v) => v.to_string(),
+            BacnetValue::Boolean(v) => if *v { "active".into() } else { "inactive".into() },
+            BacnetValue::Text(v) => v.clone(),
+        }
+    }
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            BacnetValue::Real(v) => Some(*v as f64),
+            BacnetValue::Unsigned(v) => Some(*v as f64),
+            BacnetValue::Signed(v) => Some(*v as f64),
+            BacnetValue::Enumerated(v) => Some(*v as f64),
+            _ => None,
+        }
+    }
+}
+
+/// Parse a ComplexACK ReadProperty value (any application type).
+pub fn parse_read_property_value(packet: &[u8], invoke_id: u8) -> Option<BacnetValue> {
+    let apdu = apdu_from_bvlc(packet)?;
+    if apdu.len() < 4 || apdu[0] & 0xF0 != 0x30 || apdu[1] != invoke_id || apdu[2] != 0x0C {
+        return None;
+    }
+    let mut i = 3;
+    if apdu.get(i)? & 0xF8 != 0x08 {
+        return None;
+    }
+    i += 1 + (apdu[i] & 0x07) as usize;
+    if apdu.get(i)? & 0xF8 != 0x18 {
+        return None;
+    }
+    i += 1 + (apdu[i] & 0x07) as usize;
+    if apdu.get(i).map(|b| b & 0xF8 == 0x28).unwrap_or(false) {
+        i += 1 + (apdu[i] & 0x07) as usize;
+    }
+    if apdu.get(i) != Some(&0x3E) {
+        return None;
+    }
+    i += 1;
+    let tag = *apdu.get(i)?;
+    let app_tag = tag >> 4;
+    let mut len = (tag & 0x07) as usize;
+    i += 1;
+    if len == 5 {
+        let marker = *apdu.get(i)?;
+        i += 1;
+        if marker == 254 {
+            len = u16::from_be_bytes([*apdu.get(i)?, *apdu.get(i + 1)?]) as usize;
+            i += 2;
+        } else if marker == 255 {
+            len = u32::from_be_bytes([*apdu.get(i)?, *apdu.get(i + 1)?, *apdu.get(i + 2)?, *apdu.get(i + 3)?]) as usize;
+            i += 4;
+        } else {
+            len = marker as usize;
+        }
+    }
+    let data = apdu.get(i..i + len)?;
+    match app_tag {
+        1 => Some(BacnetValue::Boolean(len != 0)), // boolean: length field is value
+        2 => {
+            let mut v = 0u32;
+            for b in data { v = (v << 8) | *b as u32; }
+            Some(BacnetValue::Unsigned(v))
+        }
+        3 => {
+            let mut v: i32 = if data.first().map(|b| b & 0x80 != 0).unwrap_or(false) { -1 } else { 0 };
+            for b in data { v = (v << 8) | *b as i32; }
+            Some(BacnetValue::Signed(v))
+        }
+        4 if len == 4 => Some(BacnetValue::Real(f32::from_be_bytes([data[0], data[1], data[2], data[3]]))),
+        7 if len >= 1 => Some(BacnetValue::Text(
+            String::from_utf8_lossy(&data[1..]).trim().to_string(),
+        )),
+        9 => {
+            let mut v = 0u32;
+            for b in data { v = (v << 8) | *b as u32; }
+            Some(BacnetValue::Enumerated(v))
+        }
+        _ => None,
+    }
+}
+
+/// Read one property value read-only (present-value etc).
+pub fn read_property_value(
+    ip: Ipv4Addr,
+    port: u16,
+    object_type: u32,
+    instance: u32,
+    property_id: u32,
+    invoke_id: u8,
+    timeout: Duration,
+) -> Option<BacnetValue> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect((ip, port)).ok()?;
+    socket
+        .send(&encode_read_property_object(object_type, instance, property_id, invoke_id))
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 2048];
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        socket.set_read_timeout(Some(remaining)).ok()?;
+        let (n, from) = socket.recv_from(&mut buf).ok()?;
+        if from.ip() != std::net::IpAddr::V4(ip) {
+            continue;
+        }
+        if let Some(v) = parse_read_property_value(&buf[..n], invoke_id) {
+            return Some(v);
+        }
+        if let Some(apdu) = apdu_from_bvlc(&buf[..n]) {
+            if apdu.len() >= 2 && apdu[1] == invoke_id && apdu[0] & 0xF0 != 0x30 {
+                return None; // Error/Reject/Abort
+            }
+        }
+    }
+}
+
+/// BACnet engineering units (subset) label.
+pub fn units_label(code: u32) -> String {
+    match code {
+        62 => "°C".into(),
+        64 => "°F".into(),
+        53 => "Pa".into(),
+        54 => "kPa".into(),
+        95 => "no units".into(),
+        98 => "%".into(),
+        27 => "V".into(),
+        3 => "A".into(),
+        48 => "kW".into(),
+        19 => "kWh".into(),
+        87 => "m³/h".into(),
+        74 => "L/s".into(),
+        other => format!("units {other}"),
+    }
+}
+
+/// Build a ComplexACK ReadProperty REAL response (simulator + tests).
+pub fn encode_read_property_real_response(
+    object_type: u32,
+    instance: u32,
+    property_id: u32,
+    invoke_id: u8,
+    value: f32,
+) -> Vec<u8> {
+    let oid: u32 = (object_type << 22) | (instance & 0x3F_FFFF);
+    let mut apdu = vec![0x30, invoke_id, 0x0C, 0x0C];
+    apdu.extend_from_slice(&oid.to_be_bytes());
+    let prop_bytes = minimal_bytes(property_id);
+    apdu.push(0x18 | prop_bytes.len() as u8);
+    apdu.extend_from_slice(&prop_bytes);
+    apdu.push(0x3E);
+    apdu.push(0x44); // application tag 4 (real), length 4
+    apdu.extend_from_slice(&value.to_be_bytes());
+    apdu.push(0x3F);
+    let mut packet = vec![0x81, 0x0A, 0x00, 0x00, 0x01, 0x00];
+    packet.extend_from_slice(&apdu);
+    let len = packet.len() as u16;
+    packet[2..4].copy_from_slice(&len.to_be_bytes());
+    packet
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::*;
+
+    #[test]
+    fn present_value_real_roundtrip() {
+        let req = encode_read_property_object(0, 1, 85, 0x31);
+        assert_eq!(req[0], 0x81);
+        let resp = encode_read_property_real_response(0, 1, 85, 0x31, 12.8);
+        let v = parse_read_property_value(&resp, 0x31).unwrap();
+        assert!((v.as_f64().unwrap() - 12.8).abs() < 0.01);
+        assert_eq!(parse_read_property_value(&resp, 0x32), None);
+    }
+
+    #[test]
+    fn units_labels() {
+        assert_eq!(units_label(62), "°C");
+        assert_eq!(units_label(95), "no units");
+    }
 }
 
 #[cfg(test)]

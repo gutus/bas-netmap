@@ -5,8 +5,26 @@ scan the connected IP network (any laptop interface) + serial network, visualize
 communication health, follow a troubleshooter advisor checklist, and export
 PDF evidence with an auto timeline-based filename.
 
-**Status: Slice 3 — serial capture + frames** (on top of Slice 2 IP
-discovery). Serial port enumeration (COMx / /dev/tty.usbserial /
+**Status: Slice 4 — health + advisor** (on top of Slice 3 serial capture
+and Slice 2 IP discovery). Rust health engine: overall 0–100 + IP Network /
+Serial subscores, confidence from frames/devices/duration, deduction
+waterfall with evidence refs, parameters (response avg/p95, jitter, loss,
+CRC/framing, timeouts, exceptions, bus/network load, availability, Wi-Fi
+signal, MS/TP token rotation), per-device health worst-first. Weights:
+silent serial 14 · duplicate IP 10/device · CRC 5+count (cap 12) · bus load
+>75% 8 · weak Wi-Fi 8 · latency >100 ms 8 · unknown 2/device (full table in
+`health.rs`). The score is a weighted heuristic index for before/after
+comparison, not an absolute standard — disclaimer shown in UI. Advisor:
+evidence rules Critical→Low with exact checks, evidence frame/device jump,
+tick-off persisted in session state, estimated gain, targeted retest of
+ticked items only. Watch mode with interval, offline/error-spike alerts,
+health trend. Read live values read-only (BACnet present-value/units,
+Modbus TCP/RTU FC03/FC04 scaling/units, auto-refresh, evidence snapshots;
+write functions rejected). IP tools: subnet calculator, duplicate-IP
+finder, free-IP suggestion (verify before assigning), rogue-DHCP best
+effort with honest limits. SNMP v2c read-only sysName/ifTable/LLDP-MIB with
+community input; simulator virtual SNMP switch + BACnet present-value
+responders, labelled SIMULATOR. Serial port enumeration (COMx / /dev/tty.usbserial /
 /dev/ttyUSB, USB VID/PID/manufacturer/product, RS485/RS232 adapter guess),
 listen-only passive capture that never transmits, active-read polling
 (Modbus FC3 / BACnet MS/TP Who-Is only — no write functions), inter-frame
@@ -93,8 +111,8 @@ Per OS notes:
 
 1. **Shell/UI + simulator mode + repo/CI** (merged, PR #1)
 2. **IP network discovery/topology, Ping/Open web UI real, Safe Apply platform layer** (merged, PR #2)
-3. **Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode, pcapng** ← this slice
-4. Health engine + advisor rules + retest
+3. **Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode, pcapng** (merged, PR #3)
+4. **Health engine + advisor rules + retest + watch + live values + IP tools/SNMP** ← this slice
 5. PDF evidence + signature + bundle + session store/compare/trend
 6. Packaging, signing, bench/site hardware verification
 
@@ -143,6 +161,23 @@ missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
   (LINKTYPE_USER0 with per-packet protocol/summary comments) for
   Wireshark. The full evidence bundle arrives in Slice 5.
 - Linux: user may need `dialout` group for /dev/ttyUSB* access.
+
+## Slice 4 usage
+
+- Health/advisor update automatically from scan + capture evidence (or
+  simulator faults when no real evidence). Tick fixed advisor items, then
+  **Retest after fixes** re-polls only those items; serial items on real
+  hardware need a fresh listen-only capture or confirmed active-read —
+  health is never faked.
+- **Watch mode** (header/Section 2): choose interval; rescans run in the
+  background, offline/error-spike/health-drop alerts land in Section 2 +
+  timeline, trend sparkline builds per cycle.
+- **Read live values**: select a device, set BACnet object or Modbus
+  unit/address/scaling, read or auto-refresh, snapshot values for evidence.
+- **IP tools + SNMP** card (Section 2): subnet calculator, duplicate/free-IP
+  from current scan, rogue-DHCP check, switch SNMP/LLDP probe (simulator
+  mode probes the virtual switch). Free-IP and DHCP results carry their
+  limits in the UI — verify before acting on a live network.
 
 ## Safety rules
 
