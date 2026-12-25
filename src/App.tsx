@@ -19,6 +19,14 @@ import {
   type FrameRecord,
   type SerialPortInfo,
 } from "./serial";
+import {
+  buildEvidence,
+  type Analysis,
+  type DhcpResult,
+  type LiveValue,
+  type SnmpResult,
+  type SubnetInfo,
+} from "./health";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const slug = (s: string) =>
@@ -80,17 +88,20 @@ export default function App() {
   const [presetName, setPresetName] = useState("");
 
   // Simulator faults / health
+  const [analysis, setAnalysis] = useState<Analysis | null>(null);
   const [faults, setFaults] = useState<Record<FaultKey, boolean>>({ silentSlave: true, crc: true, vfdException: true, unknown: true });
   const activeFaults = FAULTS.filter((f) => faults[f.key]);
   const health = 100 - activeFaults.reduce((a, f) => a + f.deduction, 0);
   const ipScoreSim = Math.max(0, 87 - activeFaults.filter((f) => f.scope === "ip").reduce((a, f) => a + f.deduction, 0));
   const serScoreLive = serialStats ? serialStats.score : null;
-  const displayHealth = serialStats
-    ? Math.round(((scanResult ? scanResult.ip_score : ipScoreSim) + serialStats.score) / 2)
-    : scanResult ? scanResult.ip_score : health;
-  const displayIpScore = scanResult ? scanResult.ip_score : ipScoreSim;
+  const displayHealth = analysis
+    ? analysis.health.overall
+    : serialStats
+      ? Math.round(((scanResult ? scanResult.ip_score : ipScoreSim) + serialStats.score) / 2)
+      : scanResult ? scanResult.ip_score : health;
+  const displayIpScore = analysis?.health.ip_score ?? (scanResult ? scanResult.ip_score : ipScoreSim);
   const displayHealthLabel = displayHealth >= 85 ? "GOOD" : displayHealth >= 65 ? "FAIR" : displayHealth >= 40 ? "POOR" : "CRITICAL";
-  const serScore = serScoreLive ?? Math.max(0, 85 - activeFaults.filter((f) => f.scope === "serial").reduce((a, f) => a + f.deduction, 0));
+  const serScore = analysis?.health.serial_score ?? serScoreLive ?? Math.max(0, 85 - activeFaults.filter((f) => f.scope === "serial").reduce((a, f) => a + f.deduction, 0));
 
   // Section 2 state
   const [filter, setFilter] = useState("all");
@@ -107,7 +118,40 @@ export default function App() {
   const [followLive, setFollowLive] = useState(true);
   const [selectedFrame, setSelectedFrame] = useState<DisplayFrame | null>(null);
   const [bookmarks, setBookmarks] = useState<Set<string>>(new Set(["f2", "f3", "f5"]));
-  const [checked, setChecked] = useState<Set<string>>(new Set(["a5", "a6"]));
+  const [checked, setChecked] = useState<Set<string>>(() => {
+    try {
+      const saved = localStorage.getItem("basnet-advisor-checked");
+      return saved ? new Set(JSON.parse(saved) as string[]) : new Set(["a5", "a6"]);
+    } catch {
+      return new Set(["a5", "a6"]);
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("basnet-advisor-checked", JSON.stringify([...checked]));
+    } catch { /* session state only */ }
+  }, [checked]);
+
+  // Slice 4 state
+  const [resolvedIds, setResolvedIds] = useState<string[]>([]);
+  const [retesting, setRetesting] = useState(false);
+  const [watchOn, setWatchOn] = useState(false);
+  const [watchInterval, setWatchInterval] = useState(30);
+  const [watchAlerts, setWatchAlerts] = useState<{ level: string; text: string; time: string }[]>([]);
+  const [trend, setTrend] = useState<{ time: string; health: number }[]>([]);
+  const [snapshots, setSnapshots] = useState<{ time: string; health: number; ip: number | null; serial: number | null; devices: number; errors: number }[]>([]);
+  const watchPrev = useRef<unknown>(null);
+  const [liveCfg, setLiveCfg] = useState({ label: "Supply air temp", objectType: "0", instance: "1", unit: "1", address: "100", quantity: "2", dataType: "u16", scale: "0.1", offset: "0", unitLabel: "°C" });
+  const [liveValue, setLiveValue] = useState<LiveValue | null>(null);
+  const [liveAuto, setLiveAuto] = useState(false);
+  const [valueSnapshots, setValueSnapshots] = useState<string[]>([]);
+  const [subnetInput, setSubnetInput] = useState("192.168.1.10/24");
+  const [subnetInfo, setSubnetInfo] = useState<SubnetInfo | null>(null);
+  const [ipToolsResult, setIpToolsResult] = useState<{ duplicates: { ip: string; macs: string[] }[]; free_ips: string[]; note: string } | null>(null);
+  const [dhcpResult, setDhcpResult] = useState<DhcpResult | null>(null);
+  const [switchIp, setSwitchIp] = useState("192.168.1.2");
+  const [snmpCommunity, setSnmpCommunity] = useState("public");
+  const [snmpResult, setSnmpResult] = useState<SnmpResult | null>(null);
 
   // Section 4 state
   const [reportType, setReportType] = useState("BeforeFix");
@@ -286,6 +330,257 @@ export default function App() {
     }
   }
 
+
+  // Slice 4: health/advisor analysis from evidence (debounced).
+  useEffect(() => {
+    const t = setTimeout(() => {
+      const evidence = buildEvidence({
+        scan: scanResult,
+        serial: serialStats,
+        frames: liveFrames,
+        interfaceKind: mode === "simulator" ? "ethernet" : selectedIface?.kind ?? "ethernet",
+        wifiSignal: selectedIface?.wifi?.signal_dbm ?? null,
+        laptopIp: mode === "real" ? eth.ip : null,
+        gateway: eth.gateway || null,
+        scanRange: scanResult?.scan_range ?? eth.scan,
+        pingSamples,
+        pingDeviceIp: device.ip ?? null,
+        resolvedIds,
+        simulator: mode === "simulator",
+        sampleFaults: !scanResult && !serialStats ? faults : null,
+      });
+      invoke<Analysis>("analyze_evidence", { evidence })
+        .then((a) => {
+          setAnalysis(a);
+          setTrend((tr) => {
+            const point = { time: clock.time, health: a.health.overall };
+            return tr.length && tr[tr.length - 1].health === point.health ? tr : [...tr.slice(-29), point];
+          });
+          setSnapshots((sn) => {
+            const snap = {
+              time: clock.time,
+              health: a.health.overall,
+              ip: a.health.ip_score,
+              serial: a.health.serial_score,
+              devices: a.health.devices_worst_first.length,
+              errors: a.health.parameters.crc_errors + a.health.parameters.timeouts + a.health.parameters.exceptions,
+            };
+            return sn.length && sn[sn.length - 1].health === snap.health && sn[sn.length - 1].devices === snap.devices
+              ? sn
+              : [...sn.slice(-19), snap];
+          });
+        })
+        .catch(() => setAnalysis(null));
+    }, 400);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanResult, serialStats, liveFrames.length, faults, resolvedIds, pingSamples.length, mode]);
+
+  async function retestChecked() {
+    if (!analysis) return;
+    const items = analysis.advisor
+      .filter((a) => checked.has(a.id))
+      .map((a) => ({ id: a.id, retest_kind: a.retest_kind, retest_target: a.retest_target }));
+    if (!items.length) {
+      setNotice("Tick the fixed advisor items first, then Retest re-polls only those items.");
+      return;
+    }
+    setRetesting(true);
+    try {
+      const results = await invoke<{ id: string; resolved: boolean; detail: string }[]>(
+        "retest_items",
+        {
+          request: {
+            items,
+            bacnet_port: mode === "simulator" ? simInfo?.bacnet_port ?? 47808 : Number(eth.bacnetPort) || 47808,
+            modbus_port: mode === "simulator" ? simInfo?.modbus_port ?? 502 : 502,
+            simulator: mode === "simulator",
+            simulator_faults: activeFaults.map((f) => f.key),
+          },
+        },
+      );
+      const resolved = results.filter((r) => r.resolved).map((r) => r.id);
+      if (resolved.length) setResolvedIds((r) => [...new Set([...r, ...resolved])]);
+      logTimeline(results.map((r) => `Retest ${r.id}: ${r.resolved ? "RESOLVED" : "still present"} — ${r.detail}`));
+      setNotice(
+        `Retest: ${results.map((r) => `${r.id} ${r.resolved ? "✓ resolved" : "✗ " + r.detail}`).join(" · ")}${resolved.length ? " · health updated from retest evidence" : ""}`,
+      );
+    } catch (err) {
+      setNotice(`Retest needs the Tauri desktop backend: ${String(err)}`);
+    } finally {
+      setRetesting(false);
+    }
+  }
+
+  // Slice 4 watch mode: periodic rescan + alert evaluation + trend.
+  useEffect(() => {
+    if (!watchOn) return;
+    const tick = async () => {
+      await startScan();
+    };
+    const t = setInterval(tick, Math.max(10, watchInterval) * 1000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [watchOn, watchInterval, mode, ifaceKey]);
+
+  useEffect(() => {
+    if (!analysis) return;
+    const snapshot = {
+      health: analysis.health.overall,
+      devices: analysis.health.devices_worst_first.map((d) => ({
+        key: d.key,
+        name: d.name,
+        health: d.health,
+        online: d.health > 0,
+      })),
+      error_frames:
+        analysis.health.parameters.crc_errors +
+        analysis.health.parameters.timeouts +
+        analysis.health.parameters.exceptions,
+    };
+    if (watchPrev.current) {
+      invoke<{ level: string; text: string }[]>("watch_evaluate", {
+        prev: watchPrev.current,
+        next: snapshot,
+      })
+        .then((alerts) => {
+          if (alerts.length) {
+            setWatchAlerts((a) =>
+              [...alerts.map((x) => ({ ...x, time: clock.time })), ...a].slice(0, 20),
+            );
+            logTimeline(alerts.map((x) => `Watch ${x.level}: ${x.text}`));
+          }
+        })
+        .catch(() => {});
+    }
+    watchPrev.current = snapshot;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [analysis]);
+
+  async function readLiveValue() {
+    const isBacnet = device.protocols.includes("bacnet");
+    
+    const kind = mode === "simulator" && !scanResult
+      ? "simulator"
+      : isBacnet
+        ? "bacnet"
+        : device.zone === "serial"
+          ? "modbus-rtu"
+          : "modbus-tcp";
+    if (kind === "modbus-rtu" && ser.mode !== "Active-read" && mode === "real") {
+      if (!window.confirm("Active-read will transmit a read-only Modbus FC3/FC4 poll on the serial bus. Listen-only never transmits. Continue?")) return;
+    }
+    try {
+      const value = await invoke<LiveValue>("read_live_value", {
+        request: {
+          kind,
+          ip: device.ip ?? null,
+          port: isBacnet
+            ? mode === "simulator" ? simInfo?.bacnet_port ?? 47808 : Number(eth.bacnetPort) || 47808
+            : mode === "simulator" ? simInfo?.modbus_port ?? 502 : 502,
+          bacnet_object_type: Number(liveCfg.objectType) || 0,
+          bacnet_instance: Number(liveCfg.instance) || 1,
+          modbus_unit: Number(liveCfg.unit) || 1,
+          modbus_function: 3,
+          modbus_address: Number(liveCfg.address) || 100,
+          modbus_quantity: Number(liveCfg.quantity) || 2,
+          data_type: liveCfg.dataType,
+          scale: Number(liveCfg.scale) || 1,
+          offset: Number(liveCfg.offset) || 0,
+          unit: liveCfg.unitLabel,
+          label: liveCfg.label,
+          serial_port: mode === "simulator" ? "simulator" : ser.port,
+          baud: Number(ser.baud) || 9600,
+          format: ser.format,
+        },
+      });
+      setLiveValue(value);
+      setNotice(`${value.label}: ${value.value} ${value.unit} — ${value.status}`);
+    } catch (err) {
+      setLiveValue(null);
+      setNotice(`Read live values: ${String(err)}`);
+    }
+  }
+
+  useEffect(() => {
+    if (!liveAuto) return;
+    const t = setInterval(readLiveValue, 3000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveAuto, device, liveCfg]);
+
+  async function runSubnetCalc() {
+    try {
+      const info = await invoke<SubnetInfo>("subnet_calculate", {
+        input: subnetInput,
+        containsIp: eth.ip || null,
+      });
+      setSubnetInfo(info);
+    } catch (err) {
+      setNotice(`Subnet calculator: ${String(err)}`);
+    }
+  }
+
+  async function runIpTools() {
+    try {
+      const used = scanResult ? scanResult.devices.map((d) => d.ip) : [];
+      const entries = scanResult
+        ? scanResult.devices.map((d) => ({ ip: d.ip, mac: d.mac }))
+        : [];
+      const result = await invoke<{ duplicates: { ip: string; macs: string[] }[]; free_ips: string[]; note: string }>(
+        "ip_tools",
+        {
+          request: {
+            cidr: eth.scan,
+            used,
+            reserved: [eth.ip, eth.gateway].filter(Boolean),
+            entries,
+          },
+        },
+      );
+      setIpToolsResult(result);
+      setNotice(
+        `IP tools: ${result.duplicates.length} duplicate IP(s) · free suggestions ${result.free_ips.join(", ")}. ${result.note}`,
+      );
+    } catch (err) {
+      setNotice(`IP tools: ${String(err)}`);
+    }
+  }
+
+  async function runDhcpCheck() {
+    try {
+      const result = await invoke<DhcpResult>("dhcp_check", { simulator: mode === "simulator" });
+      setDhcpResult(result);
+      logTimeline([`DHCP check: ${result.note}`]);
+      setNotice(`DHCP: ${result.note}`);
+    } catch (err) {
+      setNotice(`DHCP check: ${String(err)}`);
+    }
+  }
+
+  async function runSnmp() {
+    try {
+      const ip = mode === "simulator" ? "127.0.0.1" : switchIp;
+      let port = mode === "simulator" ? simInfo?.snmp_port ?? 161 : 161;
+      if (mode === "simulator" && !simInfo?.snmp_port) {
+        const info = await invoke<SimulatorInfo>("simulator_start");
+        setSimInfo(info);
+        port = info.snmp_port ?? 161;
+      }
+      const result = await invoke<SnmpResult>("snmp_probe", {
+        ip,
+        port,
+        community: snmpCommunity,
+        simulator: mode === "simulator",
+      });
+      setSnmpResult(result);
+      logTimeline([`SNMP ${ip}: ${result.sys_name ?? "no response"} · ${result.note}`]);
+      setNotice(`SNMP ${result.sys_name ?? ip}: ${result.note}`);
+    } catch (err) {
+      setNotice(`SNMP/LLDP: ${String(err)}`);
+    }
+  }
+
   const connectionSettings = (snapshot: boolean) => ({
     interface_name: eth.iface,
     mode: snapshot ? "dhcp" : eth.mode === "DHCP" ? "dhcp" : "static",
@@ -443,28 +738,55 @@ export default function App() {
     ? visibleFrames.find((f) => f.group_key === selectedFrame.group_key)!
     : visibleFrames[0];
 
-  const advisorItems = [
-    ...(serialStats
-      ? serialStats.advisor.map((a, i) => ({
-          id: `serial-a${i}`,
-          priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
-          text: a.text,
-          gain: a.gain,
-          frameId: undefined as string | undefined,
-        }))
-      : []),
-    ...(scanResult
-      ? scanResult.advisor.map((a, i) => ({
-          id: `scan-a${i}`,
-          priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
-          text: a.text,
-          gain: a.gain,
-          frameId: undefined as string | undefined,
-        }))
-      : serialStats
-        ? []
-        : ADVISOR.filter((a) => !a.fault || faults[a.fault]).map((a) => ({ ...a, frameId: a.frameId as string | undefined }))),
-  ];
+  const advisorItems = analysis
+    ? analysis.advisor.map((a) => ({
+        id: a.id,
+        priority: a.priority.toUpperCase() as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+        text: a.title,
+        gain: a.gain,
+        frameId: a.evidence_kind === "frame" ? a.evidence_ref : undefined as string | undefined,
+        checks: a.checks,
+        evidence: a.evidence,
+        evidenceKind: a.evidence_kind,
+        evidenceRef: a.evidence_ref,
+      }))
+    : [
+        ...(serialStats
+          ? serialStats.advisor.map((a, i) => ({
+              id: `serial-a${i}`,
+              priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+              text: a.text,
+              gain: a.gain,
+              frameId: undefined as string | undefined,
+              checks: [] as string[],
+              evidence: "",
+              evidenceKind: "",
+              evidenceRef: "",
+            }))
+          : []),
+        ...(scanResult
+          ? scanResult.advisor.map((a, i) => ({
+              id: `scan-a${i}`,
+              priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+              text: a.text,
+              gain: a.gain,
+              frameId: undefined as string | undefined,
+              checks: [] as string[],
+              evidence: "",
+              evidenceKind: "",
+              evidenceRef: "",
+            }))
+          : serialStats
+            ? []
+            : ADVISOR.filter((a) => !a.fault || faults[a.fault]).map((a) => ({
+                ...a,
+                frameId: a.frameId as string | undefined,
+                checks: [] as string[],
+                evidence: "",
+                evidenceKind: a.frameId ? "frame" : "",
+                evidenceRef: a.frameId ?? "",
+              }))),
+      ];
   const advisorDone = advisorItems.filter((a) => checked.has(a.id)).length;
   const advisorGain = advisorItems.filter((a) => !checked.has(a.id)).reduce((s, a) => s + a.gain, 0);
   const completeness = signed ? 100 : 92;
@@ -532,7 +854,7 @@ export default function App() {
         <button className={`btn ${mode === "simulator" ? "on" : ""}`} onClick={() => { setMode("simulator"); setScanResult(null); setNotice("Simulator mode — sample data + loopback virtual devices only."); }}>🧪 Simulator</button>
         <button className={`btn ${mode === "real" ? "on" : ""}`} onClick={() => { setMode("real"); setScanResult(null); setNotice(selectedIface ? `Real interface mode: ${interfaceLabel(selectedIface)}. Start scan probes only the selected interface/range, read-only.` : "Real interface mode — no interface detected yet (desktop app required)."); }}>🌐 Real interface</button>
         <button className={`btn ${captureRunning ? "danger" : ""}`} onClick={toggleCapture}>{captureRunning ? "■ Stop serial capture" : "⏺ Serial capture"}</button>
-        <button className="btn" onClick={() => setNotice("Watch mode ON (simulator). Real watch/alerts: later slice.")}>👁 Watch mode ON</button>
+        <button className={`btn ${watchOn ? "on" : ""}`} onClick={() => { setWatchOn(!watchOn); setNotice(watchOn ? "Watch mode OFF." : `Watch mode ON — rescan every ${watchInterval}s, offline/error-spike alerts + health trend in Section 2.`); }}>👁 Watch mode {watchOn ? "ON" : "OFF"}</button>
         <button className="btn" onClick={() => { setOpen(4); setNotice("Compare last session: see session library in Section 4 (simulator data)."); }}>⇄ Compare last session</button>
         <button className={`btn ${fieldMode ? "on" : ""}`} onClick={() => setFieldMode(!fieldMode)}>🤚 Field mode {fieldMode ? "ON" : "OFF"}</button>
         <button className="btn" onClick={() => { setOpen(4); setNotice("PDF evidence export arrives in Slice 5. Preview + filename + signature work now."); }}>📄 Export PDF evidence</button>
@@ -657,7 +979,8 @@ export default function App() {
           <div className="body">
             <div className="chips">
               <button className="chipBtn" disabled={scanning} onClick={startScan}>{scanning ? "⏳ Scanning…" : mode === "simulator" ? "▶ Start simulator scan" : "▶ Start scan"}</button>
-              <button className="chipBtn" onClick={() => setNotice("Watch mode ON (simulator).")}>👁 Watch mode ON</button>
+              <button className={`chipBtn ${watchOn ? "on" : ""}`} onClick={() => setWatchOn(!watchOn)}>👁 Watch {watchOn ? "ON" : "OFF"}</button>
+              <label className="small">every <select value={watchInterval} onChange={(e) => setWatchInterval(Number(e.target.value))}><option value={15}>15s</option><option value={30}>30s</option><option value={60}>60s</option><option value={300}>5m</option></select></label>
               <button className="chipBtn" onClick={() => setOpen(4)}>⇄ Compare last session</button>
               <span className="small">{scanResult
                 ? `Last scan ${clock.time} · ${scanResult.devices.length} devices · ${scanResult.alive_hosts}/${scanResult.scanned_hosts} alive · ${(scanResult.duration_ms / 1000).toFixed(1)}s · ${scanResult.simulator ? "SIMULATOR loopback" : scanResult.interface_name} · range ${scanResult.scan_range}`
@@ -670,23 +993,30 @@ export default function App() {
                   <b className="t">♥ Communication health index</b>
                   IP Network <b>{displayIpScore}</b><div className="bar"><i style={{ width: `${displayIpScore}%` }} /></div>
                   Serial RS-485 <b>{mode === "real" && scanResult && !serialStats ? "—" : serScore}</b><div className="bar"><i className="amber" style={{ width: `${mode === "real" && scanResult && !serialStats ? 0 : serScore}%` }} /></div>
-                  <div className="small">{scanResult
-                    ? `Confidence ${scanResult.confidence} — ${scanResult.devices.length} IP devices · ${scanResult.scanned_hosts} hosts scanned${scanResult.avg_latency_ms != null ? ` · avg latency ${scanResult.avg_latency_ms.toFixed(1)} ms` : ""}${serialStats ? ` · serial ${serialStats.frames} frames` : mode === "real" ? " · serial not captured yet" : " · serial sample"}`
-                    : serialStats
-                      ? `Serial capture ${captureRunning ? "LIVE" : "stopped"} — ${serialStats.frames} frames · ${serialStats.devices.length} serial devices · ${serialStats.duration_s.toFixed(0)}s · ${serialStats.label}`
-                      : "Confidence High — sample topology (simulator). Start serial capture for live frames."}</div>
+                  <div className="small">{analysis
+                    ? `Confidence ${analysis.health.confidence} (${analysis.health.confidence_percent}%) — frames/devices/duration evidence · ${analysis.health.devices_worst_first.length} devices`
+                    : scanResult
+                      ? `Confidence ${scanResult.confidence} — ${scanResult.devices.length} IP devices`
+                      : "Confidence from evidence volume once analysis runs (desktop backend)."}</div>
+                  <div className="small">{analysis?.health.disclaimer ?? "Weighted heuristic index for before/after comparison — not an absolute standard."}</div>
                 </div>
               </div></div>
               <div className="card"><b className="t">Why this score? Deduction waterfall</b>
                 <div className="kv"><span>Start</span><b>100</b></div>
-                {scanResult || serialStats
-                  ? [...(scanResult?.deductions ?? []), ...(serialStats?.deductions ?? [])].map((d, i) => (
-                      <div className="kv" key={`${d.label}-${i}`}><span>{d.label} <span className="small">({d.evidence})</span></span><b>−{d.points}</b></div>
+                {analysis
+                  ? analysis.health.deductions.map((d) => (
+                      <div className="kv" key={d.id}><span>[{d.scope}] {d.label} <span className="small">({d.evidence})</span></span><b>−{d.points}</b></div>
                     ))
-                  : activeFaults.map((f) => <div className="kv" key={f.key}><span>{f.label}</span><b>−{f.deduction}</b></div>)}
-                {((scanResult || serialStats)
-                  ? (scanResult?.deductions.length ?? 0) + (serialStats?.deductions.length ?? 0) === 0
-                  : activeFaults.length === 0) && (
+                  : scanResult || serialStats
+                    ? [...(scanResult?.deductions ?? []), ...(serialStats?.deductions ?? [])].map((d, i) => (
+                        <div className="kv" key={`${d.label}-${i}`}><span>{d.label} <span className="small">({d.evidence})</span></span><b>−{d.points}</b></div>
+                      ))
+                    : activeFaults.map((f) => <div className="kv" key={f.key}><span>{f.label}</span><b>−{f.deduction}</b></div>)}
+                {(analysis
+                  ? analysis.health.deductions.length === 0
+                  : (scanResult || serialStats)
+                    ? (scanResult?.deductions.length ?? 0) + (serialStats?.deductions.length ?? 0) === 0
+                    : activeFaults.length === 0) && (
                   <div className="kv"><span>No deductions</span><b>−0</b></div>
                 )}
                 <div className="kv"><span>Result</span><b>{displayHealth} {displayHealthLabel}</b></div>
@@ -695,17 +1025,41 @@ export default function App() {
             <div className="card"><b className="t">Health parameters</b>
               <div className="grid">
                 <div>
-                  <div className="kv"><span>Response speed / latency</span><b>18 ms avg</b></div>
-                  <div className="kv"><span>Jitter / stability</span><b>±6 ms</b></div>
-                  <div className="kv"><span>Packet / frame loss</span><b>2.1%</b></div>
-                  <div className="kv"><span>CRC / framing errors</span><b>{serialStats ? serialStats.devices.reduce((a, d) => a + d.errors, 0) : faults.crc ? 3 : 0}</b></div>
+                  <div className="kv"><span>Response speed avg / p95</span><b>{analysis?.health.parameters.avg_latency_ms != null ? `${analysis.health.parameters.avg_latency_ms.toFixed(0)} / ${analysis.health.parameters.p95_latency_ms?.toFixed(0) ?? "—"} ms` : "—"}</b></div>
+                  <div className="kv"><span>Jitter / stability</span><b>{analysis?.health.parameters.jitter_ms != null ? `±${analysis.health.parameters.jitter_ms.toFixed(0)} ms` : "—"}</b></div>
+                  <div className="kv"><span>Packet / frame loss</span><b>{analysis?.health.parameters.loss_percent != null ? `${analysis.health.parameters.loss_percent.toFixed(1)}%` : "—"}</b></div>
+                  <div className="kv"><span>CRC / framing errors</span><b>{analysis ? `${analysis.health.parameters.crc_errors} / ${analysis.health.parameters.framing_errors}` : faults.crc ? 3 : 0}</b></div>
                 </div>
                 <div>
-                  <div className="kv"><span>Timeouts / no response</span><b>{serialStats ? serialStats.devices.filter((d) => d.silent).length : faults.silentSlave ? 14 : 0}</b></div>
-                  <div className="kv"><span>Exceptions / retries</span><b>{serialStats ? serialStats.advisor.filter((a) => a.text.startsWith("Exceptions")).length : faults.vfdException ? 5 : 0}</b></div>
-                  <div className="kv"><span>Bus / network load</span><b>{serialStats ? `${serialStats.bus_load_percent}%` : "38%"}</b></div>
-                  <div className="kv"><span>Device availability</span><b>{serialStats ? `${serialStats.devices.filter((d) => !d.silent).length} / ${serialStats.devices.length} serial` : faults.silentSlave ? "11 / 13" : "12 / 13"}</b></div>
+                  <div className="kv"><span>Timeouts / no response</span><b>{analysis?.health.parameters.timeouts ?? (faults.silentSlave ? 14 : 0)}</b></div>
+                  <div className="kv"><span>Exceptions / retries</span><b>{analysis?.health.parameters.exceptions ?? (faults.vfdException ? 5 : 0)}</b></div>
+                  <div className="kv"><span>Bus / network load</span><b>{analysis ? `${analysis.health.parameters.bus_load_percent.toFixed(0)}%` : serialStats ? `${serialStats.bus_load_percent}%` : "38%"}</b></div>
+                  <div className="kv"><span>Device availability</span><b>{analysis?.health.parameters.availability_percent != null ? `${analysis.health.parameters.availability_percent.toFixed(0)}%` : "—"}</b></div>
+                  <div className="kv"><span>Wi-Fi signal</span><b>{analysis?.health.parameters.wifi_signal_dbm != null ? `${analysis.health.parameters.wifi_signal_dbm} dBm` : selectedIface?.wifi?.signal_dbm != null ? `${selectedIface.wifi.signal_dbm} dBm` : "—"}</b></div>
+                  <div className="kv"><span>MS/TP token rotation</span><b>{analysis?.health.parameters.token_rotation_ms != null ? `${analysis.health.parameters.token_rotation_ms.toFixed(0)} ms` : "—"}</b></div>
                 </div>
+              </div>
+            </div>
+            <div className="grid">
+              <div className="card"><b className="t">Per-device health — worst first</b>
+                {analysis?.health.devices_worst_first.length
+                  ? analysis.health.devices_worst_first.slice(0, 8).map((d) => (
+                      <div className="kv" key={`${d.scope}-${d.key}`}><span>{d.name} <span className="small">{d.detail}</span></span><b>♥{d.health}</b></div>
+                    ))
+                  : <div className="small">Analysis pending (desktop backend).</div>}
+              </div>
+              <div className="card"><b className="t">👁 Watch mode {watchOn ? `ON · every ${watchInterval}s` : "OFF"} · health trend</b>
+                {trend.length > 1 ? (
+                  <svg viewBox="0 0 300 60" style={{ width: "100%", height: 60 }}>
+                    <polyline fill="none" stroke="#38bdf8" strokeWidth="2"
+                      points={trend.map((pt, i) => `${(i * 300) / Math.max(1, trend.length - 1)},${58 - pt.health * 0.55}`).join(" ")} />
+                  </svg>
+                ) : <div className="small">Trend builds as scans/captures/watch cycles complete.</div>}
+                <div className="small">{trend.map((pt) => `${pt.time} ♥${pt.health}`).join(" → ") || "No trend points yet"}</div>
+                {watchAlerts.map((a, i) => (
+                  <div className="small" key={i}><span className={a.level === "CRITICAL" ? "crit" : a.level === "HIGH" ? "high" : ""}>{a.level}</span> {a.time} · {a.text}</div>
+                ))}
+                {watchAlerts.length === 0 && <div className="small">No watch alerts. Offline / error-spike / health-drop alerts appear here + timeline.</div>}
               </div>
             </div>
             <div className="chips">
@@ -759,7 +1113,8 @@ export default function App() {
                   }}>
                     🌐 Open web UI
                   </button>
-                  <button className="chipBtn" onClick={() => setNotice(scanResult ? `Live values: BACnet identity + Modbus registers shown in device detail (read-only). Continuous value polling: Slice 3–4.` : `Simulator live values for ${device.name}: read-only sample values.`)}>📖 Read live values</button>
+                  <button className="chipBtn" onClick={readLiveValue}>📖 Read live values</button>
+                  <button className={`chipBtn ${liveAuto ? "on" : ""}`} onClick={() => setLiveAuto(!liveAuto)}>↻ Auto-refresh {liveAuto ? "ON" : "OFF"}</button>
                 </div>
                 {!device.ip && <div className="small">Ping disabled: serial-only device, no IP. Open web UI disabled: no web server.</div>}
                 {device.ip && (
@@ -770,6 +1125,47 @@ export default function App() {
                   </div>
                 )}
                 {webMsg && <div className="small">{webMsg}</div>}
+                <div className="small">
+                  <b>Live value config (read-only):</b> BACnet object type/instance present-value · Modbus unit/address/quantity, scaling + units.
+                </div>
+                <div className="grid">
+                  <label>Label<input value={liveCfg.label} onChange={(e) => setLiveCfg({ ...liveCfg, label: e.target.value })} /></label>
+                  <label>BACnet object type / instance
+                    <span style={{ display: "flex", gap: 6 }}>
+                      <input value={liveCfg.objectType} onChange={(e) => setLiveCfg({ ...liveCfg, objectType: e.target.value })} />
+                      <input value={liveCfg.instance} onChange={(e) => setLiveCfg({ ...liveCfg, instance: e.target.value })} />
+                    </span>
+                  </label>
+                  <label>Modbus unit / address / qty
+                    <span style={{ display: "flex", gap: 6 }}>
+                      <input value={liveCfg.unit} onChange={(e) => setLiveCfg({ ...liveCfg, unit: e.target.value })} />
+                      <input value={liveCfg.address} onChange={(e) => setLiveCfg({ ...liveCfg, address: e.target.value })} />
+                      <input value={liveCfg.quantity} onChange={(e) => setLiveCfg({ ...liveCfg, quantity: e.target.value })} />
+                    </span>
+                  </label>
+                  <label>Data type / scale / offset / unit
+                    <span style={{ display: "flex", gap: 6 }}>
+                      <select value={liveCfg.dataType} onChange={(e) => setLiveCfg({ ...liveCfg, dataType: e.target.value })}>
+                        <option>u16</option><option>i16</option><option>u32</option><option>i32</option><option>f32</option>
+                      </select>
+                      <input value={liveCfg.scale} onChange={(e) => setLiveCfg({ ...liveCfg, scale: e.target.value })} />
+                      <input value={liveCfg.offset} onChange={(e) => setLiveCfg({ ...liveCfg, offset: e.target.value })} />
+                      <input value={liveCfg.unitLabel} onChange={(e) => setLiveCfg({ ...liveCfg, unitLabel: e.target.value })} />
+                    </span>
+                  </label>
+                </div>
+                {liveValue && (
+                  <div className="small">
+                    <b>{liveValue.label}: {liveValue.value} {liveValue.unit}</b> · {liveValue.status} · raw {liveValue.raw}
+                    <br />
+                    <button className="linkBtn" onClick={() => {
+                      const snap = `${clock.time} · ${device.name} · ${liveValue.label} = ${liveValue.value} ${liveValue.unit}${liveValue.simulator ? " (SIM)" : ""}`;
+                      setValueSnapshots((v) => [snap, ...v].slice(0, 10));
+                      logTimeline([`Value snapshot: ${snap}`]);
+                    }}>📌 Snapshot value for PDF evidence</button>
+                  </div>
+                )}
+                {valueSnapshots.map((v, i) => <div className="small" key={i}>📌 {v}</div>)}
                 <label>📝 Add note/photo — tagged note (Observation / Fault found / Fixed / Follow-up)
                   <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note for this device…" />
                 </label>
@@ -782,15 +1178,72 @@ export default function App() {
                 <b>Read live values:</b> strictly read-only BACnet/Modbus, snapshot to PDF.<br />
                 <b>Add note/photo:</b> tagged timestamped note + before/after photos to timeline/PDF.
                 <div className="chips">
-                  <button className="chipBtn" onClick={() => setNotice(scanResult ? `IP tools: scan range ${scanResult.scan_range} · duplicate-IP + unknown flags in topology/advisor. Subnet calculator/rogue DHCP/free-IP: later slice.` : "IP tools: duplicate-IP + unknown detection run with a real scan. Subnet calculator/rogue DHCP/free-IP: later slice.")}>IP tools</button>
-                  <button className="chipBtn" onClick={() => setNotice("Switch SNMP/LLDP port mapping: later slice where managed switches support it — links stay honestly labelled inferred until then.")}>Switch SNMP/LLDP</button>
-                  <button className="chipBtn" onClick={() => setNotice("Watch alerts arrive with real watch mode (Slice 2+).")}>Watch alerts</button>
+                  <button className="chipBtn" onClick={runIpTools}>IP tools</button>
+                  <button className="chipBtn" onClick={runDhcpCheck}>Rogue DHCP check</button>
+                  <button className="chipBtn" onClick={runSnmp}>Switch SNMP/LLDP</button>
+                  <button className={`chipBtn ${watchOn ? "on" : ""}`} onClick={() => setWatchOn(!watchOn)}>Watch alerts {watchOn ? "ON" : "OFF"}</button>
+                </div>
+              </div>
+            </div>
+            <div className="card"><b className="t">🧰 IP tools + switch SNMP/LLDP (read-only)</b>
+              <div className="grid">
+                <div>
+                  <label>Subnet calculator (IP/prefix or IP/mask)<input value={subnetInput} onChange={(e) => setSubnetInput(e.target.value)} /></label>
+                  <button className="chipBtn" onClick={runSubnetCalc}>Calculate subnet</button>
+                  {subnetInfo && (
+                    <div className="small">
+                      {subnetInfo.cidr} · network {subnetInfo.network} · broadcast {subnetInfo.broadcast}<br />
+                      mask {subnetInfo.netmask} · wildcard {subnetInfo.wildcard} · hosts {subnetInfo.first_host}–{subnetInfo.last_host} ({subnetInfo.host_count})<br />
+                      {subnetInfo.is_private ? "Private" : "Public"} range{subnetInfo.contains != null ? ` · laptop ${eth.ip} ${subnetInfo.contains ? "inside" : "OUTSIDE"} this subnet` : ""}
+                    </div>
+                  )}
+                  {ipToolsResult && (
+                    <div className="small">
+                      Duplicates: {ipToolsResult.duplicates.length
+                        ? ipToolsResult.duplicates.map((d) => `${d.ip} (${d.macs.join(" / ")})`).join("; ")
+                        : "none in current scan"}<br />
+                      Free-IP suggestions: {ipToolsResult.free_ips.join(", ") || "none"}<br />
+                      {ipToolsResult.note}
+                    </div>
+                  )}
+                  {dhcpResult && (
+                    <div className="small">
+                      DHCP{dhcpResult.simulator ? " (SIMULATOR)" : ""}: {dhcpResult.offers.length
+                        ? dhcpResult.offers.map((o) => `server ${o.server_ip} offers ${o.offered_ip}${o.router ? ` gw ${o.router}` : ""}${o.lease_s ? ` lease ${o.lease_s}s` : ""}`).join("; ")
+                        : "no offers"}<br />
+                      {dhcpResult.rogue_suspected ? "⚠ ROGUE SUSPECTED — " : ""}{dhcpResult.note}
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <label>Switch IP<input value={switchIp} onChange={(e) => setSwitchIp(e.target.value)} /></label>
+                  <label>SNMP read community<input value={snmpCommunity} onChange={(e) => setSnmpCommunity(e.target.value)} /></label>
+                  <button className="chipBtn" onClick={runSnmp}>Probe SNMP/LLDP{mode === "simulator" ? " (simulator switch)" : ""}</button>
+                  {snmpResult && (
+                    <div className="small">
+                      {snmpResult.sys_name ?? snmpResult.ip}{snmpResult.simulator ? " (SIMULATOR)" : ""}<br />
+                      {snmpResult.sys_descr ?? ""}<br />
+                      Interfaces: {snmpResult.interfaces.join(", ") || "—"}<br />
+                      LLDP neighbors: {snmpResult.lldp_neighbors.join(", ") || "none reported"}<br />
+                      {snmpResult.confirmed_links.map((l, i) => <span key={i}>🔗 {l}<br /></span>)}
+                      {snmpResult.note}
+                    </div>
+                  )}
+                  <div className="small">SNMP v2c read-only (sysName/sysDescr/ifTable/LLDP-MIB). Confirmed links upgrade from inferred to solid; unmanaged switches stay inferred.</div>
                 </div>
               </div>
             </div>
             <div className="card"><b className="t">⏱ Session replay timeline</b>
               <input type="range" min={0} max={100} value={replay} onChange={(e) => setReplay(Number(e.target.value))} />
-              <div className="small">Replay at {replay}% — health + topology as they were at that moment (simulator snapshots; real replay from session store, Slice 5).</div>
+              <div className="small">
+                {snapshots.length
+                  ? (() => {
+                      const idx = Math.min(snapshots.length - 1, Math.floor((replay / 100) * snapshots.length));
+                      const snap = snapshots[idx];
+                      return `Replay ${snap.time} — health ♥${snap.health} · IP ${snap.ip ?? "—"} · Serial ${snap.serial ?? "—"} · ${snap.devices} devices · ${snap.errors} errors (${idx + 1}/${snapshots.length} snapshots this session; persisted replay with session store, Slice 5)`;
+                    })()
+                  : `Replay at ${replay}% — snapshots record on each scan/capture/watch cycle this session.`}
+              </div>
             </div>
           </div>
         )}
@@ -845,8 +1298,14 @@ export default function App() {
                 <label className="check" key={a.id}>
                   <input type="checkbox" checked={checked.has(a.id)} onChange={() => { const c = new Set(checked); c.has(a.id) ? c.delete(a.id) : c.add(a.id); setChecked(c); }} />
                   <span>
-                    <span className={a.priority === "CRITICAL" ? "crit" : a.priority === "HIGH" ? "high" : ""}>{a.priority}</span> {a.text} <span className="small">(+{a.gain} health)</span>
-                    {a.frameId && <button className="linkBtn" onClick={(e) => { e.preventDefault(); const f = allDisplayFrames.find((x) => x.group_key === a.frameId); if (f) { setFrameFilter("all"); setSelectedFrame(f); } }}>evidence frame ★</button>}
+                    <span className={a.priority === "CRITICAL" ? "crit" : a.priority === "HIGH" ? "high" : ""}>{a.priority}</span> {a.text} <span className="small">(+{a.gain} health){a.evidence ? ` · evidence: ${a.evidence}` : ""}</span>
+                    {a.checks.length > 0 && (
+                      <ol className="small" style={{ margin: "4px 0 4px 16px", padding: 0 }}>
+                        {a.checks.map((c, i) => <li key={i}>{c}</li>)}
+                      </ol>
+                    )}
+                    {a.frameId && <button className="linkBtn" onClick={(e) => { e.preventDefault(); const f = allDisplayFrames.find((x) => x.group_key === a.frameId || x.group_key.includes(a.frameId!.replace("rtu-", ""))); if (f) { setFrameFilter("all"); setSelectedFrame(f); setNotice(`Evidence frame #${f.id}: ${f.summary}`); } else setNotice(`Evidence: ${a.evidence}`); }}>→ jump to evidence frame ★</button>}
+                    {a.evidenceKind === "device" && <button className="linkBtn" onClick={(e) => { e.preventDefault(); const target = allDevices.find((d) => d.id === a.evidenceRef || d.ip === a.evidenceRef); if (target) { setDevice(target); setOpen(2); setNotice(`Evidence device: ${target.name}`); } else setNotice(`Evidence: ${a.evidence}`); }}>→ jump to evidence device</button>}
                   </span>
                 </label>
               ))}
@@ -854,10 +1313,10 @@ export default function App() {
                 <div className="small"><b>Session timeline</b><br />{timelineLog.slice(0, 8).map((t, i) => <span key={i}>{t}<br /></span>)}</div>
               )}
               <div className="chips">
-                <button className="chipBtn" onClick={() => setNotice("Retest: tick fixed items, then Start capture / Start scan again to re-poll and update health (targeted retest engine: Slice 4).")}>↻ Retest after fixes</button>
+                <button className="chipBtn" disabled={retesting} onClick={retestChecked}>{retesting ? "Retesting…" : "↻ Retest after fixes (ticked only)"}</button>
                 <button className="chipBtn" onClick={() => setOpen(4)}>Continue to PDF evidence →</button>
               </div>
-              <div className="small">Retest re-polls only fixed items and updates health. Clicking evidence jumps to its frame.</div>
+              <div className="small">Tick fixed items (persisted in session state), then Retest re-polls only those items and updates health from evidence. Clicking evidence jumps to its frame/device.{resolvedIds.length ? ` Resolved by retest: ${resolvedIds.join(", ")}` : ""}</div>
             </div>
           </div>
         )}

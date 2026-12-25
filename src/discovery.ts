@@ -92,6 +92,7 @@ export interface SimulatorInfo {
   bacnet_port: number | null;
   modbus_port: number | null;
   bacnet_instance: number;
+  snmp_port: number | null;
   scan_range: string;
 }
 

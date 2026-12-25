@@ -220,6 +220,82 @@ pub fn encode_fc03_response(transaction: u16, unit: u8, registers: &[u16]) -> Ve
     mbap(transaction, unit, &pdu)
 }
 
+/// Read registers over Modbus TCP (FC03/FC04 only, read-only).
+pub fn read_registers_tcp(
+    ip: Ipv4Addr,
+    port: u16,
+    unit: u8,
+    function: u8,
+    address: u16,
+    quantity: u16,
+    timeout: Duration,
+) -> Result<Vec<u16>, String> {
+    if function != 3 && function != 4 {
+        return Err("Read-only: only FC03/FC04 allowed".into());
+    }
+    let addr = std::net::SocketAddr::from((ip, port));
+    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let mut pdu = vec![function];
+    pdu.extend_from_slice(&address.to_be_bytes());
+    pdu.extend_from_slice(&quantity.to_be_bytes());
+    let frame = mbap(0x4E50, unit, &pdu);
+    let resp = transact(&mut stream, &frame)?;
+    if resp.first() == Some(&(function | 0x80)) {
+        let code = resp.get(1).copied().unwrap_or(0);
+        return Err(format!("Modbus exception {:02} — {}", code, exception_label(code)));
+    }
+    if resp.first() != Some(&function) || resp.len() < 2 {
+        return Err("Unexpected Modbus response".into());
+    }
+    let byte_count = resp[1] as usize;
+    let mut regs = Vec::new();
+    let mut i = 2;
+    while i + 1 < 2 + byte_count && i + 1 < resp.len() {
+        regs.push(u16::from_be_bytes([resp[i], resp[i + 1]]));
+        i += 2;
+    }
+    Ok(regs)
+}
+
+/// Decode register(s) to an engineering value with scaling.
+/// data_type: u16 | i16 | u32 | i32 | f32 (big-endian word order).
+pub fn scale_registers(
+    regs: &[u16],
+    data_type: &str,
+    scale: f64,
+    offset: f64,
+) -> Option<f64> {
+    let raw = match data_type {
+        "u16" => *regs.first()? as f64,
+        "i16" => *regs.first()? as i16 as f64,
+        "u32" if regs.len() >= 2 => (((regs[0] as u32) << 16) | regs[1] as u32) as f64,
+        "i32" if regs.len() >= 2 => ((((regs[0] as u32) << 16) | regs[1] as u32) as i32) as f64,
+        "f32" if regs.len() >= 2 => {
+            f32::from_bits(((regs[0] as u32) << 16) | regs[1] as u32) as f64
+        }
+        _ => return None,
+    };
+    Some(raw * scale + offset)
+}
+
+#[cfg(test)]
+mod scaling_tests {
+    use super::*;
+
+    #[test]
+    fn scaling_types() {
+        assert_eq!(scale_registers(&[2304], "u16", 0.1, 0.0), Some(230.4));
+        assert_eq!(scale_registers(&[0xFF9C], "i16", 0.1, 0.0), Some(-10.0));
+        assert_eq!(scale_registers(&[0, 1000], "u32", 1.0, 0.0), Some(1000.0));
+        let bits = 12.8f32.to_bits();
+        let regs = [(bits >> 16) as u16, bits as u16];
+        assert!((scale_registers(&regs, "f32", 1.0, 0.0).unwrap() - 12.8).abs() < 0.01);
+        assert_eq!(scale_registers(&[1], "f32", 1.0, 0.0), None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

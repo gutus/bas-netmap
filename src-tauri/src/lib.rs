@@ -4,8 +4,8 @@
 //! platform layer, loopback simulator responders. Slice 3: serial port
 //! enumeration, listen-only capture + active-read polling, Modbus RTU /
 //! BACnet MS/TP / raw frame decoders, virtual serial bus simulator,
-//! pcapng export. Full health/advisor engine and PDF/session store
-//! arrive in later slices. Simulator data is always labelled; nothing
+//! pcapng export. Slice 4: health/advisor engine, watch alerts, read
+//! live values, IP tools, SNMP/LLDP. PDF/session store in Slice 5. Simulator data is always labelled; nothing
 //! here claims real-device verification.
 
 pub mod modules;
@@ -39,7 +39,7 @@ fn app_info() -> AppInfo {
     AppInfo {
         name: "BAS NetMap".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        mode: "Slice 3 · IP discovery + serial capture + simulator".to_string(),
+        mode: "Slice 4 · health + advisor + watch + live values + IP tools/SNMP".to_string(),
     }
 }
 
@@ -260,6 +260,100 @@ fn export_pcapng(state: State<AppState>, filename: String) -> Result<String, Str
     ))
 }
 
+// ------------------------------------------------------------ Slice 4
+
+#[tauri::command]
+fn analyze_evidence(evidence: modules::health::Evidence) -> modules::advisor::Analysis {
+    modules::advisor::analyze(&evidence)
+}
+
+#[tauri::command]
+async fn retest_items(
+    request: modules::advisor::RetestRequest,
+) -> Result<Vec<modules::advisor::RetestResult>, String> {
+    tauri::async_runtime::spawn_blocking(move || modules::advisor::retest(&request))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn watch_evaluate(
+    prev: modules::advisor::WatchSnapshot,
+    next: modules::advisor::WatchSnapshot,
+) -> Vec<modules::advisor::WatchAlert> {
+    modules::advisor::watch_evaluate(&prev, &next)
+}
+
+#[tauri::command]
+async fn read_live_value(
+    request: modules::values::LiveValueRequest,
+) -> Result<modules::values::LiveValue, String> {
+    tauri::async_runtime::spawn_blocking(move || modules::values::read_live_value(&request))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn subnet_calculate(
+    input: String,
+    contains_ip: Option<String>,
+) -> Result<modules::tools::SubnetInfo, String> {
+    modules::tools::subnet_calc(&input, contains_ip.as_deref())
+}
+
+#[derive(serde::Deserialize)]
+struct IpToolsRequest {
+    cidr: String,
+    used: Vec<String>,
+    reserved: Vec<String>,
+    entries: Vec<modules::tools::IpMac>,
+}
+
+#[derive(Serialize)]
+struct IpToolsResult {
+    duplicates: Vec<modules::tools::DuplicateIp>,
+    free_ips: Vec<String>,
+    note: String,
+}
+
+#[tauri::command]
+fn ip_tools(request: IpToolsRequest) -> Result<IpToolsResult, String> {
+    Ok(IpToolsResult {
+        duplicates: modules::tools::find_duplicates(&request.entries),
+        free_ips: modules::tools::suggest_free_ips(
+            &request.cidr,
+            &request.used,
+            &request.reserved,
+            5,
+        )?,
+        note: "Free-IP suggestions only — ping/ARP-verify before assigning any address.".into(),
+    })
+}
+
+#[tauri::command]
+async fn dhcp_check(simulator: bool) -> Result<modules::tools::DhcpResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::tools::dhcp_check(simulator, Duration::from_secs(3))
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn snmp_probe(
+    ip: String,
+    port: u16,
+    community: String,
+    simulator: bool,
+) -> Result<modules::tools::SnmpResult, String> {
+    let addr: Ipv4Addr = ip.parse().map_err(|_| format!("Invalid switch IP: {ip}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        modules::tools::snmp_probe(addr, port, &community, simulator)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -283,7 +377,15 @@ pub fn run() {
             serial_ports,
             serial_capture_start,
             serial_capture_stop,
-            export_pcapng
+            export_pcapng,
+            analyze_evidence,
+            retest_items,
+            watch_evaluate,
+            read_live_value,
+            subnet_calculate,
+            ip_tools,
+            dhcp_check,
+            snmp_probe
         ])
         .run(tauri::generate_context!())
         .expect("error while running BAS NetMap");

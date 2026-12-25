@@ -29,38 +29,18 @@ pub mod simulator;
 /// simulator, serial health/advisor, pcapng writer.
 pub mod serial;
 
-/// Slice 4: communication health index, subscores, deduction waterfall.
-pub mod health {
-    pub const SLICE: u8 = 4;
+/// Slice 4: communication health index, subscores, confidence,
+/// deduction waterfall, parameters, per-device health.
+pub mod health;
 
-    /// Weighted deduction model mirrored by the simulator UI.
-    pub fn score_from_deductions(deductions: &[u32]) -> u32 {
-        100u32.saturating_sub(deductions.iter().sum())
-    }
+/// Slice 4: troubleshooter advisor rules, targeted retest, watch alerts.
+pub mod advisor;
 
-    #[cfg(test)]
-    mod tests {
-        use super::score_from_deductions;
+/// Slice 4: IP tools (subnet/duplicate/free-IP/rogue DHCP) + SNMP/LLDP.
+pub mod tools;
 
-        #[test]
-        fn approved_sample_scores_72() {
-            // Slave 9 silent 14 + CRC 8 + VFD exception 4 + unknown 2.
-            assert_eq!(score_from_deductions(&[14, 8, 4, 2]), 72);
-        }
-
-        #[test]
-        fn no_faults_scores_100() {
-            assert_eq!(score_from_deductions(&[]), 100);
-        }
-    }
-}
-
-/// Slice 4: troubleshooter advisor rules from scan/capture evidence.
-/// (Slice 2 already generates advisor findings from IP scan evidence in
-/// `discovery::ip_health`; Slice 4 unifies serial + IP rules + retest.)
-pub mod advisor {
-    pub const SLICE: u8 = 4;
-}
+/// Slice 4: read live values (BACnet present-value, Modbus scaling).
+pub mod values;
 
 /// Slice 5: .basnet session store (SQLite + attachments), autosave,
 /// offline reopen, compare/trend. Timestamps stored UTC + capture offset.
