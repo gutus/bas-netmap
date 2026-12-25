@@ -1,1 +1,103 @@
-{"$schema":"https://schema.tauri.app/config/2","app":{"security":{"csp":null},"windows":[{"height":860,"minHeight":640,"minWidth":900,"title":"BAS NetMap","width":1280}]},"build":{"beforeBuildCommand":"npm run build","beforeDevCommand":"npm run dev","devUrl":"http://localhost:1420","frontendDist":"../dist"},"bundle":{"active":true,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.icns","icons/icon.ico"],"targets":"all"},"identifier":"id.basnetmap.app","productName":"BAS NetMap","version":"0.1.0"}
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BAS NetMap",
+  "version": "0.1.0",
+  "identifier": "id.basnetmap.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "BAS NetMap",
+        "width": 1280,
+        "height": 860,
+        "minWidth": 900,
+        "minHeight": 640
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "nsis",
+      "msi",
+      "app",
+      "dmg",
+      "appimage",
+      "deb"
+    ],
+    "category": "Utility",
+    "publisher": "Gutus",
+    "copyright": "Copyright © 2026 Gutus",
+    "shortDescription": "BAS network topology, health and evidence troubleshooting",
+    "longDescription": "BAS NetMap scans the connected IP network (any laptop interface) and serial RS-485/RS-232 buses, visualizes equipment topology, scores communication health, guides troubleshooting with an advisor checklist, and exports signed PDF evidence with a SHA-256 hash. Read-only by design: serial listen-only is the passive default and no write/command tools are included.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": [
+          "basnet"
+        ],
+        "name": "BAS NetMap Session",
+        "description": "BAS NetMap capture session (topology, frames, health, evidence)",
+        "role": "Editor",
+        "mimeType": "application/x-basnetmap-session"
+      }
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": [
+          "English"
+        ]
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    },
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": null,
+      "dmg": {
+        "windowSize": {
+          "width": 660,
+          "height": 400
+        },
+        "appPosition": {
+          "x": 180,
+          "y": 170
+        },
+        "applicationFolderPosition": {
+          "x": 480,
+          "y": 170
+        }
+      }
+    },
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "section": "utils",
+        "priority": "optional",
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1"
+        ]
+      }
+    }
+  }
+}

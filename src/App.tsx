@@ -39,6 +39,7 @@ import {
   type SessionSummary,
   type Signature,
 } from "./session";
+import { fileToBase64, type DriverStatus, type ImportResult } from "./capture";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const slug = (s: string) =>
@@ -97,6 +98,10 @@ export default function App() {
   const [liveFrames, setLiveFrames] = useState<FrameRecord[]>([]);
   const [serialStats, setSerialStats] = useState<CaptureStats | null>(null);
   const [presets, setPresets] = useState<string[]>([]);
+  // Slice 6: optional capture driver + imported passive evidence
+  const [driver, setDriver] = useState<DriverStatus | null>(null);
+  const [importedFrames, setImportedFrames] = useState<FrameRecord[]>([]);
+  const [importName, setImportName] = useState("");
   const [presetName, setPresetName] = useState("");
 
   // Simulator faults / health
@@ -204,6 +209,7 @@ export default function App() {
       (e) => setScanProgress(`${e.payload.message} (${e.payload.done}/${e.payload.total})`),
     );
     invoke<SerialPortInfo[]>("serial_ports").then(setSerialPorts).catch(() => setSerialPorts([]));
+    invoke<DriverStatus>("capture_driver_status").then(setDriver).catch(() => setDriver(null));
     const unFrame = listen<FrameRecord>("serial-frame", (e) =>
       setLiveFrames((f) => [...f.slice(-999), e.payload]),
     );
@@ -299,6 +305,25 @@ export default function App() {
       setNotice(msg);
     } catch (err) {
       setNotice(`.pcapng export: ${String(err)}`);
+    }
+  }
+
+  async function importCaptureFile(file: File) {
+    try {
+      const dataBase64 = await fileToBase64(file);
+      const result = await invoke<ImportResult>("import_capture", {
+        fileName: file.name,
+        dataBase64,
+        utcOffsetMin: -new Date().getTimezoneOffset(),
+      });
+      setImportedFrames(result.frames);
+      setImportName(result.file_name);
+      setLoadedFrames(null);
+      setSessionLive(true);
+      logTimeline([result.summary]);
+      setNotice(`${result.summary} · link type ${result.link_types.join(", ")} · decoded into the unified timeline (source: import). Bookmark frames as PDF evidence.`);
+    } catch (err) {
+      setNotice(`Import failed: ${String(err)}`);
     }
   }
 
@@ -745,7 +770,7 @@ export default function App() {
   });
 
   const ipFrames = scanResult ? ipFramesFromScan(scanResult, -new Date().getTimezoneOffset()) : [];
-  const hasLiveFrames = liveFrames.length > 0 || ipFrames.length > 0;
+  const hasLiveFrames = liveFrames.length > 0 || ipFrames.length > 0 || importedFrames.length > 0;
   const sampleDisplay: DisplayFrame[] = FRAMES.filter((f) => !f.fault || faults[f.fault]).map((f) => ({
     id: f.id,
     ts_utc_ms: Date.now(),
@@ -765,7 +790,7 @@ export default function App() {
   }));
   const allDisplayFrames = loadedFrames
     ? groupFrames(loadedFrames.map((f) => ({ ...f, raw: undefined })) as unknown as FrameRecord[])
-    : hasLiveFrames ? groupFrames([...ipFrames, ...liveFrames]) : sampleDisplay;
+    : hasLiveFrames ? groupFrames([...ipFrames, ...liveFrames, ...importedFrames]) : sampleDisplay;
   const visibleFrames = allDisplayFrames.filter((f) => {
     if (frameFilter === "all") return true;
     if (frameFilter === "errors") return f.error;
@@ -832,7 +857,7 @@ export default function App() {
   // ---------- Slice 5: session data / save / autosave / evidence ----------
   function buildSessionData(): SessionData {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Local timezone";
-    const framesSource = loadedFrames ?? (hasLiveFrames ? [...ipFrames, ...liveFrames] : sampleDisplay);
+    const framesSource = loadedFrames ?? (hasLiveFrames ? [...ipFrames, ...liveFrames, ...importedFrames] : sampleDisplay);
     return {
       meta: {
         name: sessionName, area, engineer, number: sessionNumber, report_type: reportType,
@@ -1198,6 +1223,36 @@ export default function App() {
                 <div className="small">Listen-only is the passive default and never transmits. Active-read transmits read-only polls only (Modbus FC3 / BACnet Who-Is) after confirmation — no write functions exist.</div>
               </div>
             </div>
+            <div className="grid">
+              <div className="card"><b className="t">Passive capture driver (optional)</b>
+                {driver ? (
+                  <>
+                    <div className="kv"><span>{driver.driver_name} · {driver.os}</span><b>{driver.detected ? "✓ Detected" : "○ Not detected"}</b></div>
+                    <div className="small">{driver.detail}</div>
+                    <div className="small">{driver.passive_note}</div>
+                    <div className="small">⚠ {driver.permission_note}</div>
+                    {!driver.detected && <div className="small">{driver.install_guide.map((g, i) => <span key={i}>{i + 1}. {g}<br /></span>)}</div>}
+                    <div className="chips">
+                      <button className="chipBtn" onClick={async () => { try { setDriver(await invoke<DriverStatus>("capture_driver_status")); } catch { setNotice("Driver check needs the desktop app."); } }}>↻ Re-check driver</button>
+                      <button className="chipBtn" onClick={async () => { try { setNotice(await invoke<string>("open_web_ui", { url: driver.install_url })); } catch { setNotice(`Official download: ${driver.install_url}`); } }}>⬇ Official {driver.driver_name} download</button>
+                      <button className="chipBtn" onClick={() => setOpen(3)}>Import .pcap/.pcapng in Section 3 →</button>
+                    </div>
+                    <div className="small">Free Npcap is never bundled with BAS NetMap (redistribution needs an OEM license) — install it yourself from the official site.</div>
+                  </>
+                ) : <div className="small">Driver check runs in the desktop app. Active probes + serial capture work without any capture driver; .pcap/.pcapng import also needs none.</div>}
+              </div>
+              <div className="card"><b className="t">Hardware bench-test readiness</b>
+                <div className="small">
+                  Full checklist: <span className="mono">docs/HARDWARE-TEST.md</span> in the repo.<br />
+                  1. Laptop (Win/Mac/Linux) + Ethernet & Wi-Fi interfaces detected above<br />
+                  2. Managed switch: SNMP community + LLDP for confirmed port mapping; mirror/SPAN port for passive capture<br />
+                  3. BACnet/IP controller + Modbus TCP device: read-only discovery + live values<br />
+                  4. USB-RS485 adapter: listen-only first (A/B/GND, never transmit on a live bus)<br />
+                  5. Record results in the template, export PDF evidence BeforeFix/AfterFix<br />
+                  Simulator results are labelled and never claimed as hardware-verified.
+                </div>
+              </div>
+            </div>
             <div className="card"><b className="t">Simulator fault injection</b>
               <div className="small">Toggle faults and watch health, waterfall, topology, frames and advisor react. Simulator only — never mixed with real scan results.</div>
               <div className="chips">
@@ -1507,12 +1562,20 @@ export default function App() {
               ))}
               <button className={`chipBtn ${followLive ? "on" : ""}`} onClick={() => setFollowLive(!followLive)}>Follow live {followLive ? "●" : "○"}</button>
               <button className="chipBtn" onClick={exportPcapng}>Export .pcapng</button>
+              <label className="chipBtn" style={{ cursor: "pointer" }}>
+                ⬆ Import .pcap/.pcapng
+                <input type="file" accept=".pcap,.pcapng,.cap" style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) importCaptureFile(f); e.target.value = ""; }} />
+              </label>
+              {importedFrames.length > 0 && <button className="chipBtn" onClick={() => { setImportedFrames([]); setImportName(""); setNotice("Imported frames cleared from the timeline."); }}>✕ Clear import ({importName})</button>}
             </div>
             <div className="small">
               {hasLiveFrames
-                ? `${liveFrames.length + ipFrames.length} frames (${liveFrames.length} serial · ${ipFrames.length} IP discovery) · ${visibleFrames.filter((f) => f.error).length} error groups shown · bus load ${serialStats?.bus_load_percent ?? 0}% · ★ ${bookmarks.size} bookmarked · repeated errors grouped with count + first/last · ${serialStats?.label ?? "IP discovery frames"}`
+                ? `${liveFrames.length + ipFrames.length + importedFrames.length} frames (${liveFrames.length} serial · ${ipFrames.length} IP discovery · ${importedFrames.length} imported${importName ? ` from ${importName}` : ""}) · ${visibleFrames.filter((f) => f.error).length} error groups shown · bus load ${serialStats?.bus_load_percent ?? 0}% · ★ ${bookmarks.size} bookmarked · repeated errors grouped with count + first/last · ${serialStats?.label ?? "IP discovery frames"}`
                 : `Sample frames · ★ ${bookmarks.size} bookmarked · repeated errors grouped · Start capture for live ${mode === "simulator" ? "virtual bus" : "serial"} frames`}
               {captureRunning && !followLive ? " · follow-live OFF (new frames still captured)" : ""}
+            </div>
+            <div className="small">
+              Passive evidence: {driver ? `${driver.driver_name} ${driver.detected ? "✓ detected" : "○ not detected"} — live passive capture is not in this build; capture with Wireshark/tcpdump (mirror/SPAN for other devices) and Import .pcap/.pcapng here. Import needs no driver.` : "import a Wireshark/tcpdump .pcap/.pcapng — decoded (ARP/BACnet/IP/Modbus TCP) into this timeline, no driver needed."}
             </div>
             <div className="card">
               {visibleFrames.length === 0 && <div className="small">No frames match this filter yet.</div>}
