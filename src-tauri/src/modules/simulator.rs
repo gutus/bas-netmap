@@ -83,6 +83,7 @@ impl Simulator {
                         Ok((mut stream, _)) => {
                             let stop = stop.clone();
                             thread::spawn(move || {
+                                let _ = stream.set_nodelay(true);
                                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
                                 let mut header = [0u8; 7];
                                 while !stop.load(Ordering::Relaxed) {
