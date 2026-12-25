@@ -24,10 +24,10 @@ pub mod safe_apply;
 /// Slice 2: loopback virtual BACnet/IP + Modbus TCP simulator responders.
 pub mod simulator;
 
-/// Slice 3: serial ports, listen-only capture, active-read polling.
-pub mod serial {
-    pub const SLICE: u8 = 3;
-}
+/// Slice 3: serial port enumeration, listen-only capture, active-read
+/// polling (read-only), RTU/MS-TP/raw decoders, virtual serial bus
+/// simulator, serial health/advisor, pcapng writer.
+pub mod serial;
 
 /// Slice 4: communication health index, subscores, deduction waterfall.
 pub mod health {

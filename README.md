@@ -5,7 +5,19 @@ scan the connected IP network (any laptop interface) + serial network, visualize
 communication health, follow a troubleshooter advisor checklist, and export
 PDF evidence with an auto timeline-based filename.
 
-**Status: Slice 2 — IP network discovery + topology.** Real active-probe
+**Status: Slice 3 — serial capture + frames** (on top of Slice 2 IP
+discovery). Serial port enumeration (COMx / /dev/tty.usbserial /
+/dev/ttyUSB, USB VID/PID/manufacturer/product, RS485/RS232 adapter guess),
+listen-only passive capture that never transmits, active-read polling
+(Modbus FC3 / BACnet MS/TP Who-Is only — no write functions), inter-frame
+gap framing, Modbus RTU + BACnet MS/TP + raw hex/ASCII decoders with
+plain-language explanations, unified IP + serial frame timeline with
+grouped errors/bookmarks, RS-485 topology nodes + serial health/advisor
+from capture evidence, virtual serial bus simulator (meter/VFD/chiller/
+silent slave, CRC/exception faults) through the same pipeline, and basic
+.pcapng export (LINKTYPE_USER0) to Downloads. Dependency: serialport
+4.10.1 (latest stable checked 2026-12-25, default-features off so Linux
+needs no libudev). Real active-probe
 discovery on any laptop interface (Ethernet, Wi-Fi, USB tethering/cellular,
 VPN, virtual/loopback): interface enumeration with Wi-Fi detail best effort,
 ping sweep, ARP table, MAC OUI vendor, reverse DNS/mDNS best effort, TCP
@@ -16,8 +28,8 @@ from scan evidence, real Ping and Open web UI, and the Safe Apply +
 Auto-Restore platform layer (Windows netsh/PowerShell incl. Public/Private,
 macOS networksetup, Linux nmcli; dry-run plan + IP-conflict guard first).
 Loopback simulator responders (virtual BACnet/IP + Modbus TCP) back the
-clearly labelled simulator scan mode and integration tests. Serial capture,
-full health/advisor engine, and PDF/session store arrive in later slices.
+clearly labelled simulator scan mode and integration tests. Full
+health/advisor engine and PDF/session store arrive in later slices.
 Real-device behaviour is not claimed verified until bench/site hardware
 testing.
 
@@ -80,8 +92,8 @@ Per OS notes:
 ## Slice roadmap
 
 1. **Shell/UI + simulator mode + repo/CI** (merged, PR #1)
-2. **IP network discovery/topology, Ping/Open web UI real, Safe Apply platform layer** ← this slice
-3. Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode
+2. **IP network discovery/topology, Ping/Open web UI real, Safe Apply platform layer** (merged, PR #2)
+3. **Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode, pcapng** ← this slice
 4. Health engine + advisor rules + retest
 5. PDF evidence + signature + bundle + session store/compare/trend
 6. Packaging, signing, bench/site hardware verification
@@ -115,6 +127,22 @@ missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
   guard and exact OS commands; Apply asks for confirmation and may need
   admin/root; Restore returns the snapshot. Auto-restore on session close
   uses the same restore path.
+
+## Slice 3 usage
+
+- **Simulator mode**: Start serial capture runs the virtual RS-485 bus
+  (or MS/TP trunk when that protocol is selected) with fault injection —
+  labelled SIMULATOR. Frames, grouping, decode/explain, topology,
+  serial health and advisor all react live.
+- **Real interface mode**: pick the detected serial port in Section 1,
+  set protocol/baud/format/range, Start capture. **Listen-only** (default)
+  is passive and never transmits — safest on a live bus. **Active-read**
+  asks for confirmation, then sends only read-only Modbus FC3 polls or
+  BACnet MS/TP Who-Is; timeouts are flagged per slave.
+- **Export .pcapng** writes captured serial frames to Downloads
+  (LINKTYPE_USER0 with per-packet protocol/summary comments) for
+  Wireshark. The full evidence bundle arrives in Slice 5.
+- Linux: user may need `dialout` group for /dev/ttyUSB* access.
 
 ## Safety rules
 
