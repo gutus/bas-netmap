@@ -1,0 +1,491 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { ADVISOR, DEVICES, FAULTS, FRAMES, type Device, type FaultKey } from "./simulator";
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const slug = (s: string) =>
+  s.trim().replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "Session";
+
+function useClock() {
+  const [now, setNow] = useState(() => new Date());
+  const startRef = useRef(performance.now());
+  const [elapsed, setElapsed] = useState(18 * 60 + 32);
+  useEffect(() => {
+    const t = setInterval(() => {
+      setNow(new Date());
+      setElapsed(18 * 60 + 32 + Math.floor((performance.now() - startRef.current) / 1000));
+    }, 1000);
+    return () => clearInterval(t);
+  }, []);
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Local timezone";
+  const off = -now.getTimezoneOffset();
+  const sign = off >= 0 ? "+" : "−";
+  const ah = Math.floor(Math.abs(off) / 60);
+  const am = Math.abs(off) % 60;
+  return {
+    now,
+    date: now.toLocaleDateString(undefined, { weekday: "short", day: "2-digit", month: "short", year: "numeric" }),
+    time: now.toLocaleTimeString(undefined, { hour12: false }),
+    tzLabel: `${tz} · UTC${sign}${ah}${am ? ":" + pad(am) : ""}`,
+    elapsedLabel: `${pad(Math.floor(elapsed / 60))}:${pad(elapsed % 60)}`,
+    stamp: `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(now.getMinutes())}`,
+  };
+}
+
+export default function App() {
+  const clock = useClock();
+  const [open, setOpen] = useState(2);
+  const [fieldMode, setFieldMode] = useState(false);
+  const [notice, setNotice] = useState("Simulator mode — sample data only. Real scan arrives in Slice 2.");
+  const [appInfo, setAppInfo] = useState("");
+
+  // Section 1 state
+  const [sessionName, setSessionName] = useState("Tower A AHU Troubleshooting");
+  const [area, setArea] = useState("Level 3 Plant Room");
+  const [engineer, setEngineer] = useState("Gutus");
+  const [eth, setEth] = useState({ iface: "Ethernet adapter", profile: "Private", mode: "Static IP", ip: "192.168.1.10", cidr: "/24", gateway: "192.168.1.1", dns: "", scan: "192.168.1.0/24", bacnetPort: "47808" });
+  const [ser, setSer] = useState({ port: "COM3 — USB-RS485", protocol: "Auto-detect", baud: "9600", format: "8N1", range: "1–32", mode: "Listen-only" });
+  const [presets, setPresets] = useState<string[]>([]);
+  const [presetName, setPresetName] = useState("");
+
+  // Simulator faults / health
+  const [faults, setFaults] = useState<Record<FaultKey, boolean>>({ silentSlave: true, crc: true, vfdException: true, unknown: true });
+  const activeFaults = FAULTS.filter((f) => faults[f.key]);
+  const health = 100 - activeFaults.reduce((a, f) => a + f.deduction, 0);
+  const ethScore = Math.max(0, 87 - activeFaults.filter((f) => f.scope === "ethernet").reduce((a, f) => a + f.deduction, 0));
+  const serScore = Math.max(0, 85 - activeFaults.filter((f) => f.scope === "serial").reduce((a, f) => a + f.deduction, 0));
+  const healthLabel = health >= 85 ? "GOOD" : health >= 65 ? "FAIR" : health >= 40 ? "POOR" : "CRITICAL";
+
+  // Section 2 state
+  const [filter, setFilter] = useState("all");
+  const [device, setDevice] = useState<Device>(DEVICES[1]);
+  const [replay, setReplay] = useState(100);
+  const [pingSamples, setPingSamples] = useState<(number | null)[]>([]);
+  const [pinging, setPinging] = useState(false);
+  const [webMsg, setWebMsg] = useState("");
+  const [note, setNote] = useState("");
+  const [notes, setNotes] = useState<string[]>([]);
+
+  // Section 3 state
+  const [frameFilter, setFrameFilter] = useState("all");
+  const [followLive, setFollowLive] = useState(true);
+  const [selectedFrame, setSelectedFrame] = useState(FRAMES[1]);
+  const [bookmarks, setBookmarks] = useState<Set<string>>(new Set(["f2", "f3", "f5"]));
+  const [checked, setChecked] = useState<Set<string>>(new Set(["a5", "a6"]));
+
+  // Section 4 state
+  const [reportType, setReportType] = useState("BeforeFix");
+  const [include, setInclude] = useState<Record<string, boolean>>({ health: true, topology: true, inventory: true, frames: true, checklist: true, notes: true, timeline: true, signoff: true });
+  const [signed, setSigned] = useState(false);
+  const sigRef = useRef<HTMLCanvasElement>(null);
+  const drawing = useRef(false);
+
+  useEffect(() => {
+    invoke<{ name: string; version: string; mode: string }>("app_info")
+      .then((i) => setAppInfo(`${i.name} v${i.version} · ${i.mode}`))
+      .catch(() => setAppInfo("Browser preview — Tauri backend not attached"));
+  }, []);
+
+  useEffect(() => {
+    if (!pinging || !device.ip) return;
+    const t = setInterval(() => {
+      setPingSamples((s) => {
+        const lost = Math.random() < (device.pingLoss ?? 0);
+        const ms = lost ? null : Math.max(1, Math.round((device.pingBase ?? 10) + (Math.random() - 0.35) * (device.pingSpread ?? 5)));
+        return [...s.slice(-29), ms];
+      });
+    }, 1000);
+    return () => clearInterval(t);
+  }, [pinging, device]);
+
+  const baseName = useMemo(
+    () => `${clock.stamp}_${slug(sessionName)}_${slug(area)}_${slug(engineer)}_Health${health}_${reportType}_Session003`,
+    [clock.stamp, sessionName, area, engineer, health, reportType],
+  );
+
+  const visibleDevices = DEVICES.filter((d) => {
+    if (d.fault && !faults[d.fault] && (d.id === "unknown")) return false;
+    if (filter === "all") return true;
+    if (filter === "problems") return d.health < 75;
+    return d.protocols.includes(filter);
+  });
+
+  const visibleFrames = FRAMES.filter((f) => {
+    if (f.fault && !faults[f.fault]) return false;
+    if (frameFilter === "all") return true;
+    if (frameFilter === "errors") return f.error;
+    return f.filter === frameFilter;
+  });
+
+  const advisorItems = ADVISOR.filter((a) => !a.fault || faults[a.fault]);
+  const advisorDone = advisorItems.filter((a) => checked.has(a.id)).length;
+  const advisorGain = advisorItems.filter((a) => !checked.has(a.id)).reduce((s, a) => s + a.gain, 0);
+  const completeness = signed ? 100 : 92;
+
+  const applyTemplate = (name: string) => {
+    if (name === "DHCP") setEth((e) => ({ ...e, mode: "DHCP" }));
+    if (name === "Static IP") setEth((e) => ({ ...e, mode: "Static IP" }));
+    if (name === "BACnet/IP") setEth((e) => ({ ...e, mode: "Static IP", bacnetPort: "47808" }));
+    if (name === "Modbus TCP") setEth((e) => ({ ...e, mode: "Static IP" }));
+    if (name === "Modbus RTU") setSer((s) => ({ ...s, protocol: "Modbus RTU", baud: "9600", format: "8N1" }));
+    if (name === "BACnet MS/TP") setSer((s) => ({ ...s, protocol: "BACnet MS/TP", baud: "38400", format: "8N1" }));
+    if (name === "Raw Hex/ASCII") setSer((s) => ({ ...s, protocol: "Raw Hex/ASCII" }));
+    setNotice(`Template applied: ${name} (fills only the relevant fields).`);
+  };
+
+  const pingStats = () => {
+    const ok = pingSamples.filter((v): v is number => v !== null);
+    const lost = pingSamples.length - ok.length;
+    return {
+      sent: pingSamples.length,
+      loss: pingSamples.length ? Math.round((lost / pingSamples.length) * 100) : 0,
+      avg: ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : null,
+      jitter: ok.length > 1 ? Math.round(ok.slice(1).reduce((a, v, i) => a + Math.abs(v - ok[i]), 0) / (ok.length - 1)) : null,
+      minmax: ok.length ? `${Math.min(...ok)} / ${Math.max(...ok)} ms` : "—",
+    };
+  };
+  const ps = pingStats();
+
+  const sectionHead = (n: number, title: string, sub: string, badge: string) => (
+    <button className="secHead" onClick={() => setOpen(open === n ? 0 : n)}>
+      <span><b>{n} · {title}</b><br /><span className="small">{sub}</span></span>
+      <span className="badge">{badge}</span>
+      <span className="chev">{open === n ? "⌃" : "⌄"}</span>
+    </button>
+  );
+
+  const sigPos = (e: React.PointerEvent) => {
+    const c = sigRef.current!;
+    const r = c.getBoundingClientRect();
+    return { x: ((e.clientX - r.left) * c.width) / r.width, y: ((e.clientY - r.top) * c.height) / r.height };
+  };
+
+  return (
+    <div className={`app ${fieldMode ? "field" : ""}`}>
+      <header className="head">
+        <div>
+          <div className="brand">BAS <span>NetMap</span> · Unified</div>
+          <div className="small">
+            {sessionName} · {area} · Engineer {engineer}<br />
+            Session #003 · <span className="live">● LIVE SESSION</span> · autosaving · <b>SIMULATOR / SAMPLE DATA</b>
+            {appInfo ? <><br />{appInfo}</> : null}
+          </div>
+        </div>
+        <div className="clock">
+          <span className="small">{clock.date}</span>
+          <b>{clock.time}</b>
+          <span className="small">{clock.tzLabel}</span><br />
+          <span className="small">elapsed {clock.elapsedLabel}</span>
+        </div>
+      </header>
+
+      <div className="chips">
+        <button className="btn" onClick={() => setNotice("Simulator: session save arrives with the session store (Slice 5). Autosave state shown only.")}>💾 Save session</button>
+        <button className="btn primary" onClick={() => { setOpen(2); setNotice("Simulator scan refreshed sample topology. Real Ethernet/serial scan: Slice 2–3."); }}>▶ Start scan / Rescan</button>
+        <button className="btn" onClick={() => setNotice("Watch mode ON (simulator). Real watch/alerts: Slice 2+.")}>👁 Watch mode ON</button>
+        <button className="btn" onClick={() => { setOpen(4); setNotice("Compare last session: see session library in Section 4 (simulator data)."); }}>⇄ Compare last session</button>
+        <button className={`btn ${fieldMode ? "on" : ""}`} onClick={() => setFieldMode(!fieldMode)}>🤚 Field mode {fieldMode ? "ON" : "OFF"}</button>
+        <button className="btn" onClick={() => { setOpen(4); setNotice("PDF evidence export arrives in Slice 5. Preview + filename + signature work now."); }}>📄 Export PDF evidence</button>
+      </div>
+      <div className="notice">{notice}</div>
+      <div className="small">Locked rule: click one section to expand it, the others close. Capture, watch mode and autosave keep running. Approved features unchanged.</div>
+
+      {/* ---------- Section 1 ---------- */}
+      <section className={`sec ${open === 1 ? "open" : ""}`}>
+        {sectionHead(1, "Session + Connection Setup", "Identity · technical templates · Ethernet + serial · Safe Apply", "✓ Connected")}
+        {open === 1 && (
+          <div className="body">
+            <div className="grid3">
+              <div className="card"><b className="t">Session identity</b>
+                <label>Session name<input value={sessionName} onChange={(e) => setSessionName(e.target.value)} /></label>
+                <label>Area / location<input value={area} onChange={(e) => setArea(e.target.value)} /></label>
+                <label>Engineer<input value={engineer} onChange={(e) => setEngineer(e.target.value)} /></label>
+                <div className="small">Flows into PDF cover + filename.<br /><span className="mono">{baseName}.pdf</span></div>
+              </div>
+              <div className="card"><b className="t">Connection templates</b>
+                <div className="small">Ethernet templates</div>
+                <div className="chips">{["DHCP", "Static IP", "BACnet/IP", "Modbus TCP"].map((t) => <button key={t} className="chipBtn" onClick={() => applyTemplate(t)}>{t}</button>)}</div>
+                <div className="small">Serial templates</div>
+                <div className="chips">{["Modbus RTU", "BACnet MS/TP", "Raw Hex/ASCII"].map((t) => <button key={t} className="chipBtn" onClick={() => applyTemplate(t)}>{t}</button>)}</div>
+                <div className="kv"><span>My saved presets</span><b>{presets.length ? presets.join(", ") : "None yet"}</b></div>
+                <label>Preset name<input value={presetName} onChange={(e) => setPresetName(e.target.value)} placeholder="My preset name" /></label>
+                <button className="btn" onClick={() => { if (presetName.trim()) { setPresets([...presets, presetName.trim()]); setPresetName(""); setNotice("Preset saved (simulator session only; persistent presets arrive with session store)."); } }}>＋ Save current as my preset</button>
+                <div className="small">Templates named only by method/protocol. No invented site presets.</div>
+              </div>
+              <div className="card"><b className="t">Safe Apply + Auto-Restore</b>
+                1. Snapshot IP/gateway/DNS/profile<br />2. IP-conflict guard<br />3. Test link → gateway → BACnet Who-Is → Modbus poll<br />4. Auto-restore on session close / one click<br />
+                <div className="small">Admin requested once per session when required. Every change → timeline + PDF. Real apply: Slice 2 (platform layer per OS).</div>
+                <div className="chips">
+                  <button className="chipBtn" onClick={() => setNotice("Simulator: connection test passed (sample). Real test: Slice 2.")}>Test connection</button>
+                  <button className="chipBtn" onClick={() => setNotice("Not applied — real IP/profile change arrives in Slice 2 with snapshot + auto-restore.")}>Apply settings</button>
+                  <button className="chipBtn" onClick={() => setNotice("Nothing to restore in simulator mode.")}>Restore previous</button>
+                </div>
+              </div>
+            </div>
+            <div className="grid">
+              <div className="card"><b className="t">Ethernet setup</b>
+                <label>Link / interface<input value={eth.iface} onChange={(e) => setEth({ ...eth, iface: e.target.value })} /></label>
+                <div className="kv"><span>Network profile (Windows)</span><b>
+                  <button className={`chipBtn ${eth.profile === "Private" ? "on" : ""}`} onClick={() => setEth({ ...eth, profile: "Private" })}>Private</button>{" "}
+                  <button className={`chipBtn ${eth.profile === "Public" ? "on" : ""}`} onClick={() => setEth({ ...eth, profile: "Public" })}>Public</button></b></div>
+                <div className="small">Private allows discovery/BACnet broadcast on BAS site network. Public blocks discovery for safety.</div>
+                <label>Address mode<select value={eth.mode} onChange={(e) => setEth({ ...eth, mode: e.target.value })}><option>Static IP</option><option>DHCP</option></select></label>
+                <label>Laptop IP<input value={eth.ip} onChange={(e) => setEth({ ...eth, ip: e.target.value })} /></label>
+                <label>Subnet mask / CIDR<input value={eth.cidr} onChange={(e) => setEth({ ...eth, cidr: e.target.value })} /></label>
+                <label>Gateway<input value={eth.gateway} onChange={(e) => setEth({ ...eth, gateway: e.target.value })} /></label>
+                <label>DNS (optional)<input value={eth.dns} onChange={(e) => setEth({ ...eth, dns: e.target.value })} /></label>
+                <label>Scan range<input value={eth.scan} onChange={(e) => setEth({ ...eth, scan: e.target.value })} /></label>
+                <label>BACnet/IP UDP port<input value={eth.bacnetPort} onChange={(e) => setEth({ ...eth, bacnetPort: e.target.value })} /></label>
+              </div>
+              <div className="card"><b className="t">Serial setup</b>
+                <label>Adapter / COM port<select value={ser.port} onChange={(e) => setSer({ ...ser, port: e.target.value })}><option>COM3 — USB-RS485</option><option>COM4 — USB-RS232</option><option>TCP serial gateway…</option></select></label>
+                <label>Protocol<select value={ser.protocol} onChange={(e) => setSer({ ...ser, protocol: e.target.value })}><option>Auto-detect</option><option>Modbus RTU</option><option>BACnet MS/TP</option><option>Raw Hex/ASCII</option></select></label>
+                <label>Baud rate<select value={ser.baud} onChange={(e) => setSer({ ...ser, baud: e.target.value })}>{["9600", "19200", "38400", "57600", "115200"].map((b) => <option key={b}>{b}</option>)}</select></label>
+                <label>Data / parity / stop<select value={ser.format} onChange={(e) => setSer({ ...ser, format: e.target.value })}><option>8N1</option><option>8E1</option><option>8O1</option></select></label>
+                <label>Slave / MAC range<input value={ser.range} onChange={(e) => setSer({ ...ser, range: e.target.value })} /></label>
+                <div className="kv"><span>Mode</span><b>
+                  <button className={`chipBtn ${ser.mode === "Listen-only" ? "on" : ""}`} onClick={() => setSer({ ...ser, mode: "Listen-only" })}>Listen-only</button>{" "}
+                  <button className={`chipBtn ${ser.mode === "Active-read" ? "on" : ""}`} onClick={() => setSer({ ...ser, mode: "Active-read" })}>Active-read</button></b></div>
+                <div className="small">Listen-only is the passive default and never transmits. Active-read is read-only. Real serial capture: Slice 3.</div>
+              </div>
+            </div>
+            <div className="card"><b className="t">Simulator fault injection</b>
+              <div className="small">Toggle faults and watch health, waterfall, topology, frames and advisor react. Simulator only — never mixed with real scan results.</div>
+              <div className="chips">
+                {FAULTS.map((f) => (
+                  <button key={f.key} className={`chipBtn ${faults[f.key] ? "danger" : ""}`} onClick={() => setFaults({ ...faults, [f.key]: !faults[f.key] })}>
+                    {faults[f.key] ? "●" : "○"} {f.label} (−{f.deduction})
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* ---------- Section 2 ---------- */}
+      <section className={`sec ${open === 2 ? "open" : ""}`}>
+        {sectionHead(2, "Health Index + Topology", "Health/waterfall · visual network map · device buttons · replay", `♥ ${health} ${healthLabel}`)}
+        {open === 2 && (
+          <div className="body">
+            <div className="chips">
+              <button className="chipBtn" onClick={() => setNotice("Simulator scan refreshed. Real scan: Slice 2.")}>▶ Start scan</button>
+              <button className="chipBtn" onClick={() => setNotice("Watch mode ON (simulator).")}>👁 Watch mode ON</button>
+              <button className="chipBtn" onClick={() => setOpen(4)}>⇄ Compare last session</button>
+              <span className="small">Last scan {clock.time} · 13 devices · 1,284 frames · simulator</span>
+            </div>
+            <div className="grid">
+              <div className="card"><div className="healthBox">
+                <div><div className="score">{health}</div><b>{healthLabel}</b></div>
+                <div className="grow">
+                  <b className="t">♥ Communication health index</b>
+                  Ethernet / TCP-IP <b>{ethScore}</b><div className="bar"><i style={{ width: `${ethScore}%` }} /></div>
+                  Serial RS-485 <b>{serScore}</b><div className="bar"><i className="amber" style={{ width: `${serScore}%` }} /></div>
+                  <div className="small">Confidence <b>High</b> — 1,284 frames · 13 devices · 18 min capture (simulator)</div>
+                </div>
+              </div></div>
+              <div className="card"><b className="t">Why this score? Deduction waterfall</b>
+                <div className="kv"><span>Start</span><b>100</b></div>
+                {activeFaults.map((f) => <div className="kv" key={f.key}><span>{f.label}</span><b>−{f.deduction}</b></div>)}
+                {activeFaults.length === 0 && <div className="kv"><span>No active faults</span><b>−0</b></div>}
+                <div className="kv"><span>Result</span><b>{health} {healthLabel}</b></div>
+              </div>
+            </div>
+            <div className="card"><b className="t">Health parameters</b>
+              <div className="grid">
+                <div>
+                  <div className="kv"><span>Response speed / latency</span><b>18 ms avg</b></div>
+                  <div className="kv"><span>Jitter / stability</span><b>±6 ms</b></div>
+                  <div className="kv"><span>Packet / frame loss</span><b>2.1%</b></div>
+                  <div className="kv"><span>CRC / framing errors</span><b>{faults.crc ? 3 : 0}</b></div>
+                </div>
+                <div>
+                  <div className="kv"><span>Timeouts / no response</span><b>{faults.silentSlave ? 14 : 0}</b></div>
+                  <div className="kv"><span>Exceptions / retries</span><b>{faults.vfdException ? 5 : 0}</b></div>
+                  <div className="kv"><span>Bus / network load</span><b>38%</b></div>
+                  <div className="kv"><span>Device availability</span><b>{faults.silentSlave ? "11 / 13" : "12 / 13"}</b></div>
+                </div>
+              </div>
+            </div>
+            <div className="chips">
+              {[["all", "All"], ["problems", "Problems only"], ["ethernet", "Ethernet"], ["serial", "Serial"], ["bacnet", "BACnet/IP"], ["modbus", "Modbus"]].map(([v, l]) => (
+                <button key={v} className={`chipBtn ${filter === v ? "on" : ""}`} onClick={() => setFilter(v)}>{l}</button>
+              ))}
+            </div>
+            <div className="map">
+              <div className="zone zoneEth"><span>ETHERNET ZONE · BACnet/IP + Modbus TCP</span></div>
+              <div className="zone zoneSer"><span>RS-485 SERIAL BUS · Modbus RTU · LISTEN-ONLY</span></div>
+              <svg className="links" viewBox="0 0 1000 360" preserveAspectRatio="none">
+                <line x1="500" y1="105" x2="170" y2="105" stroke="#38bdf8" strokeWidth="3" />
+                <line x1="500" y1="105" x2="830" y2="105" stroke="#38bdf8" strokeWidth="3" />
+                <line x1="500" y1="105" x2="500" y2="187" stroke="#38bdf8" strokeWidth="3" strokeDasharray="7 7" opacity=".65" />
+                {faults.unknown && <line x1="500" y1="187" x2="830" y2="187" stroke="#ef4444" strokeWidth="3" strokeDasharray="7 7" />}
+                <line x1="130" y1="302" x2="870" y2="302" stroke="#f59e0b" strokeWidth="4" />
+              </svg>
+              {visibleDevices.map((d) => (
+                <button key={d.id} className={`node ${d.health < 40 ? "bad" : d.health < 75 ? "warn" : ""} ${device.id === d.id ? "sel" : ""}`}
+                  style={{ left: `${d.x}%`, top: `${d.y}%` }}
+                  onClick={() => { setDevice(d); setPingSamples([]); setPinging(false); setWebMsg(""); }}>
+                  <b>{d.name} · ♥{d.health}</b>{d.sub}
+                </button>
+              ))}
+            </div>
+            <div className="small">Solid = SNMP-confirmed cabling · faded dashed = inferred · red dashed = problem · health colour + score on every device. Click a device. Simulator topology.</div>
+            <div className="grid">
+              <div className="card"><b className="t">{device.name} · health {device.health}</b>
+                {device.detail}
+                <div className="small">Link evidence shown as confirmed vs inferred. Per-device health included.</div>
+                <div className="chips">
+                  <button className="chipBtn" disabled={!device.ip} title={device.ip ? "" : "Serial-only device has no IP to ping"} onClick={() => { setPinging(!pinging); if (!pinging) setPingSamples([]); }}>
+                    📶 {pinging ? "Stop ping" : "Ping"}
+                  </button>
+                  <button className="chipBtn" disabled={!device.web?.length} title={device.web?.length ? "" : "No web service / serial-only"} onClick={() => setWebMsg(`Simulator: would open ${device.web![0].url} in the default browser. Login stays in the browser; NetMap never saves credentials. Timeline event logged.`)}>
+                    🌐 Open web UI
+                  </button>
+                  <button className="chipBtn" onClick={() => setNotice(`Simulator live values for ${device.name}: read-only sample values. Real BACnet/Modbus read: Slice 2–3.`)}>📖 Read live values</button>
+                </div>
+                {!device.ip && <div className="small">Ping disabled: serial-only device, no IP. Open web UI disabled: no web server.</div>}
+                {device.ip && (
+                  <div className="small">
+                    Ping {device.name} ({device.ip}) every 1s · sent {ps.sent} · loss {ps.loss}% · avg {ps.avg ?? "—"} ms · jitter {ps.jitter ?? "—"} ms · min/max {ps.minmax}
+                    {ps.sent > 3 && ps.loss > 20 ? " · Verdict: Unstable — check cable / switch port / IP conflict" : ps.sent > 3 ? " · Verdict: Stable" : ""}
+                    <br />ICMP blocked but BACnet answering shows a firewall note, not false offline.
+                  </div>
+                )}
+                {webMsg && <div className="small">{webMsg}</div>}
+                <label>📝 Add note/photo — tagged note (Observation / Fault found / Fixed / Follow-up)
+                  <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note for this device…" />
+                </label>
+                <button className="chipBtn" onClick={() => { if (note.trim()) { setNotes([...notes, `${clock.time} · ${device.name} · ${note.trim()}`]); setNote(""); } }}>Add note to timeline</button>
+                {notes.map((n, i) => <div className="small" key={i}>{n}</div>)}
+              </div>
+              <div className="card"><b className="t">Device actions</b>
+                <b>Ping:</b> continuous latency/loss/jitter/min-avg-max; feeds health + timeline.<br />
+                <b>Open web UI:</b> detected 80/443 in browser; no saved credentials; greyed out serial-only.<br />
+                <b>Read live values:</b> strictly read-only BACnet/Modbus, snapshot to PDF.<br />
+                <b>Add note/photo:</b> tagged timestamped note + before/after photos to timeline/PDF.
+                <div className="chips">
+                  <button className="chipBtn" onClick={() => setNotice("IP tools (subnet calculator, rogue DHCP, duplicate IP, free-IP) arrive in Slice 2.")}>IP tools</button>
+                  <button className="chipBtn" onClick={() => setNotice("Switch SNMP/LLDP port mapping arrives in Slice 2 where managed switches support it.")}>Switch SNMP/LLDP</button>
+                  <button className="chipBtn" onClick={() => setNotice("Watch alerts arrive with real watch mode (Slice 2+).")}>Watch alerts</button>
+                </div>
+              </div>
+            </div>
+            <div className="card"><b className="t">⏱ Session replay timeline</b>
+              <input type="range" min={0} max={100} value={replay} onChange={(e) => setReplay(Number(e.target.value))} />
+              <div className="small">Replay at {replay}% — health + topology as they were at that moment (simulator snapshots; real replay from session store, Slice 5).</div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* ---------- Section 3 ---------- */}
+      <section className={`sec ${open === 3 ? "open" : ""}`}>
+        {sectionHead(3, "Capture Frames + Troubleshooter Advisor", "Unified timeline · grouped errors · decode · checklist", `${visibleFrames.filter((f) => f.error).length} errors`)}
+        {open === 3 && (
+          <div className="body">
+            <div className="chips">
+              <button className="chipBtn" onClick={() => setNotice("Simulator capture stopped. Real capture: Slice 2–3; passive Ethernet needs optional Npcap/libpcap.")}>■ Stop capture</button>
+              {[["all", "All"], ["errors", "Errors only"], ["bacnet", "BACnet/IP"], ["modbus", "Modbus RTU"], ["mstp", "BACnet MS/TP"], ["unknown", "Unknown"]].map(([v, l]) => (
+                <button key={v} className={`chipBtn ${frameFilter === v ? "on" : ""}`} onClick={() => setFrameFilter(v)}>{l}</button>
+              ))}
+              <button className={`chipBtn ${followLive ? "on" : ""}`} onClick={() => setFollowLive(!followLive)}>Follow live {followLive ? "●" : "○"}</button>
+              <button className="chipBtn" onClick={() => setNotice(".pcapng export arrives in Slice 5 (evidence bundle).")}>Export .pcapng</button>
+            </div>
+            <div className="small">1,284 frames · {visibleFrames.filter((f) => f.error).length} errors shown · bus load 38% · ★ {bookmarks.size} bookmarked · repeated errors grouped with count + first/last time · simulator frames</div>
+            <div className="card">
+              {visibleFrames.map((f) => (
+                <div className={`frame ${selectedFrame.id === f.id ? "selFrame" : ""}`} key={f.id} onClick={() => setSelectedFrame(f)}>
+                  <span>{f.time}</span>
+                  <span><span className={f.error ? "err" : "ok"}>{f.proto}</span> {f.info}{f.grouped ? ` · ${f.grouped}` : ""}</span>
+                  <button className="star" title="Bookmark as PDF evidence" onClick={(e) => { e.stopPropagation(); const b = new Set(bookmarks); b.has(f.id) ? b.delete(f.id) : b.add(f.id); setBookmarks(b); }}>
+                    {bookmarks.has(f.id) ? "★" : "☆"}
+                  </button>
+                </div>
+              ))}
+              <div className="small"><b>Decode:</b> {selectedFrame.decode}<br /><span className="mono">Raw hex: {selectedFrame.hex}</span><br /><b>Explain this frame:</b> {selectedFrame.explain}</div>
+            </div>
+            <div className="card"><b className="t">Troubleshooter advisor checklist · progress {advisorDone}/{advisorItems.length} · estimated health gain +{advisorGain}</b>
+              {advisorItems.map((a) => (
+                <label className="check" key={a.id}>
+                  <input type="checkbox" checked={checked.has(a.id)} onChange={() => { const c = new Set(checked); c.has(a.id) ? c.delete(a.id) : c.add(a.id); setChecked(c); }} />
+                  <span>
+                    <span className={a.priority === "CRITICAL" ? "crit" : a.priority === "HIGH" ? "high" : ""}>{a.priority}</span> {a.text} <span className="small">(+{a.gain} health)</span>
+                    {a.frameId && <button className="linkBtn" onClick={(e) => { e.preventDefault(); const f = FRAMES.find((x) => x.id === a.frameId); if (f) setSelectedFrame(f); }}>evidence frame ★</button>}
+                  </span>
+                </label>
+              ))}
+              <div className="chips">
+                <button className="chipBtn" onClick={() => setNotice("Simulator retest: fixed items re-polled, health updated from fault toggles. Real retest: Slice 4.")}>↻ Retest after fixes</button>
+                <button className="chipBtn" onClick={() => setOpen(4)}>Continue to PDF evidence →</button>
+              </div>
+              <div className="small">Retest re-polls only fixed items and updates health. Clicking evidence jumps to its frame.</div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* ---------- Section 4 ---------- */}
+      <section className={`sec ${open === 4 ? "open" : ""}`}>
+        {sectionHead(4, "PDF Evidence + Sessions", "PDF preview · auto filename · signature · bundle · library", "📄 Ready")}
+        {open === 4 && (
+          <div className="body">
+            <div className="pages">
+              <div className="page"><b>1 · Cover</b>Health {health} {healthLabel}<br />Executive summary<br />{clock.tzLabel}<br />QR hash verify</div>
+              <div className="page"><b>2 · Health</b>Deduction waterfall<br />Topology diagram<br />Ethernet + RS-485</div>
+              <div className="page"><b>3 · Inventory</b>13 devices<br />IP/MAC/vendor<br />Protocol/model</div>
+              <div className="page"><b>4 · Evidence</b>Bookmarked frames ★{bookmarks.size}<br />Advisor checklist<br />{advisorDone}/{advisorItems.length} completed</div>
+              <div className="page"><b>5 · Sign-off</b>Auto timeline<br />Engineer signature {signed ? "✓" : "(missing)"}<br />SHA-256 footer</div>
+            </div>
+            <div className="grid">
+              <div className="card"><b className="t">Report + auto filename</b>
+                <div className="chips">
+                  {["BeforeFix", "AfterFix", "Handover", "Incident", "RoutineCheck"].map((r) => (
+                    <button key={r} className={`chipBtn ${reportType === r ? "on" : ""}`} onClick={() => setReportType(r)}>{r}</button>
+                  ))}
+                </div>
+                <div className="mono">{baseName}.pdf / .basnet / .pcapng / .csv</div>
+                <div className="small">Same base name bundle · filed Evidence/YYYY/MM/Site/ · export one zip<br />SHA-256 in every PDF footer · QR verifies offline · real export Slice 5</div>
+                <b className="t">Include in PDF</b>
+                <div className="chips">
+                  {Object.keys(include).map((k) => (
+                    <button key={k} className={`chipBtn ${include[k] ? "on" : ""}`} onClick={() => setInclude({ ...include, [k]: !include[k] })}>
+                      {include[k] ? "☑" : "☐"} {k}
+                    </button>
+                  ))}
+                </div>
+                <div className="kv"><span>Evidence completeness</span><b>{completeness}%{signed ? " — ready" : " — signature missing"}</b></div>
+                <div className="bar"><i className={signed ? "greenBar" : "amber"} style={{ width: `${completeness}%` }} /></div>
+                <button className="btn primary" onClick={() => setNotice("PDF/bundle export arrives in Slice 5. Filename, preview, toggles and signature are working shell behaviour.")}>Export evidence bundle</button>
+              </div>
+              <div className="card"><b className="t">Engineer sign-off — signature only</b>
+                <canvas ref={sigRef} className="sig" width={640} height={220}
+                  onPointerDown={(e) => { drawing.current = true; const c = sigRef.current!; const ctx = c.getContext("2d")!; ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.strokeStyle = "#0f172a"; const p = sigPos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); c.setPointerCapture(e.pointerId); }}
+                  onPointerMove={(e) => { if (!drawing.current) return; const ctx = sigRef.current!.getContext("2d")!; const p = sigPos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); setSigned(true); }}
+                  onPointerUp={() => { drawing.current = false; }} />
+                <div className="chips">
+                  <button className="chipBtn" onClick={() => { const c = sigRef.current!; c.getContext("2d")!.clearRect(0, 0, c.width, c.height); setSigned(false); }}>Clear / redo</button>
+                  <label className="chipBtn fileBtn">Upload signature image<input type="file" accept="image/*" hidden onChange={(e) => { if (e.target.files?.length) setSigned(true); }} /></label>
+                </div>
+                <div className="small">Draw with mouse, touch, or stylus. No camera-photo sign-off — desktop application.<br />
+                  Signer: {engineer} · {clock.date} {clock.time} {clock.tzLabel}.<br />
+                  Signature → PDF page 5 + stored in .basnet. Export still possible unsigned, with warning.</div>
+              </div>
+            </div>
+            <div className="card"><b className="t">Session library</b>
+              <div className="kv"><span>Session #003 · {sessionName} · LIVE</span><b>♥{health} · autosaving</b></div>
+              <div className="kv"><span>Session #002 · Tower A · OFFLINE</span><b>♥58 · reopen</b></div>
+              <div className="kv"><span>Session #001 · Handover baseline · OFFLINE</span><b>♥89 · reopen</b></div>
+              <div className="small">Health trend 89 → 58 → {health} · Compare: new / disappeared / changed / IP-changed · every scan saved, reopen offline, LIVE vs OFFLINE clear. Real session store: Slice 5.</div>
+            </div>
+          </div>
+        )}
+      </section>
+
+      <footer className="small">
+        Safety: serial listen-only passive · live values read-only · no write/command tools in V1 · unmanaged-switch topology inferred, SNMP/LLDP confirms ports ·
+        health is a comparison index, not an absolute standard · simulator/sample data only in Slice 1.
+      </footer>
+    </div>
+  );
+}
