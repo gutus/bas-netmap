@@ -5,7 +5,8 @@
 //! enumeration, listen-only capture + active-read polling, Modbus RTU /
 //! BACnet MS/TP / raw frame decoders, virtual serial bus simulator,
 //! pcapng export. Slice 4: health/advisor engine, watch alerts, read
-//! live values, IP tools, SNMP/LLDP. PDF/session store in Slice 5. Simulator data is always labelled; nothing
+//! live values, IP tools, SNMP/LLDP. Slice 5: PDF/session store.
+//! Slice 6: packaging, capture-driver detect/guide, pcap import. Simulator data is always labelled; nothing
 //! here claims real-device verification.
 
 pub mod modules;
@@ -39,7 +40,7 @@ fn app_info() -> AppInfo {
     AppInfo {
         name: "BAS NetMap".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        mode: "Slice 5 · PDF evidence + sessions".to_string(),
+        mode: "Slice 6 · packaging + capture driver".to_string(),
     }
 }
 
@@ -418,6 +419,35 @@ async fn evidence_export(
     .map_err(|e| e.to_string())?
 }
 
+// ------------------------------------------------------------ Slice 6
+
+/// Optional capture-driver detection (Npcap / libpcap): detect + guide
+/// install only. Free Npcap is never bundled (license).
+#[tauri::command]
+fn capture_driver_status() -> modules::capture_driver::DriverStatus {
+    modules::capture_driver::driver_status()
+}
+
+/// Import a .pcap/.pcapng capture (Wireshark/tcpdump/SPAN) and decode it
+/// into Section 3 timeline frames. Data arrives base64 from the file
+/// picker; size limit enforced in the parser module.
+#[tauri::command]
+async fn import_capture(
+    file_name: String,
+    data_base64: String,
+    utc_offset_min: i32,
+) -> Result<modules::capture_driver::ImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64.as_bytes())
+            .map_err(|e| format!("Could not read capture file data: {e}"))?;
+        modules::capture_driver::import_capture(&file_name, &bytes, utc_offset_min)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -458,7 +488,9 @@ pub fn run() {
             session_open,
             session_compare,
             evidence_preview,
-            evidence_export
+            evidence_export,
+            capture_driver_status,
+            import_capture
         ])
         .run(tauri::generate_context!())
         .expect("error while running BAS NetMap");

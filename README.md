@@ -5,8 +5,8 @@ scan the connected IP network (any laptop interface) + serial network, visualize
 communication health, follow a troubleshooter advisor checklist, and export
 PDF evidence with an auto timeline-based filename.
 
-**Status: Slice 5 — PDF evidence + sessions** (on top of Slice 4 health + advisor, Slice 3 serial capture
-and Slice 2 IP discovery). Rust health engine: overall 0–100 + IP Network /
+**Status: v0.1.0 — Slice 6 packaging + capture driver** (on top of Slice 5 PDF evidence + sessions,
+Slice 4 health + advisor, Slice 3 serial capture and Slice 2 IP discovery). See `CHANGELOG.md`. Rust health engine: overall 0–100 + IP Network /
 Serial subscores, confidence from frames/devices/duration, deduction
 waterfall with evidence refs, parameters (response avg/p95, jitter, loss,
 CRC/framing, timeouts, exceptions, bus/network load, availability, Wi-Fi
@@ -112,8 +112,9 @@ Per OS notes:
 2. **IP network discovery/topology, Ping/Open web UI real, Safe Apply platform layer** (merged, PR #2)
 3. **Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode, pcapng** (merged, PR #3)
 4. **Health engine + advisor rules + retest + watch + live values + IP tools/SNMP** (merged, PR #4)
-5. **PDF evidence + signature + bundle + session store/compare/trend** ← this slice
-6. Packaging, signing, bench/site hardware verification
+5. **PDF evidence + signature + bundle + session store/compare/trend** (merged, PR #5)
+6. **Packaging + capture-driver detect/guide + pcap import + hardware-test readiness** ← this slice
+   (signing certificates and bench/site hardware verification remain open gates)
 
 ## Testing approach
 
@@ -126,9 +127,16 @@ only claimed as verified after real-device testing.
 ## Capture driver
 
 Passive IP network capture is optional. Active probes and serial capture work
-without a driver. NetMap will detect Npcap (Windows) / libpcap
-(macOS/Linux), enable passive capture when present, and guide install when
-missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
+without a driver. NetMap detects Npcap (Windows, install paths + registry) /
+libpcap (macOS/Linux library paths) in Section 1 and guides install from the
+official site when missing. Free Npcap is **never bundled** (redistribution
+needs an OEM license). Live passive capture is not compiled into v0.1.0
+(a `pcap` dependency would break CI without libpcap dev libraries); instead
+**Section 3 → Import .pcap/.pcapng** decodes Wireshark/tcpdump/SPAN captures
+(ARP, BACnet/IP Who-Is/I-Am, Modbus TCP incl. exceptions, ICMP, other
+UDP/TCP, and BAS NetMap LINKTYPE_USER0 serial exports) into the unified
+timeline — import needs no driver. Mirror/SPAN port + admin/CAP_NET_RAW/
+access_bpf permission notes are shown in-app.
 
 ## Slice 2 usage
 
@@ -214,3 +222,28 @@ missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
   SQLite), sha2 0.11, qrcode 0.15, zip 9.10, base64 0.23. PDF is written by
   a small vector writer in `evidence.rs` (printpdf-equivalent for this fixed
   layout; uncompressed streams keep evidence text inspectable).
+
+## Install (v0.1.0)
+
+Installers are produced by the release workflow (tag `v*` → draft GitHub
+release): Windows NSIS `.exe` (current-user, no admin) + MSI, macOS `.dmg`,
+Linux AppImage + `.deb`. Bundle targets/category/`.basnet` file association
+are configured in `src-tauri/tauri.conf.json`; release profile is thin-LTO +
+stripped. Builds are **unsigned** in v0.1.0: Windows SmartScreen and macOS
+Gatekeeper (right-click → Open) will warn until signing certificates are
+added. The release workflow file itself must be pasted into
+`.github/workflows/release.yml` by the repo owner (the Muse GitHub
+integration cannot push workflow files).
+
+## Slice 6 usage
+
+- **Section 1 → Passive capture driver**: detected/missing status, official
+  download guide, permission + SPAN notes, re-check button.
+- **Section 3 → Import .pcap/.pcapng**: pick a Wireshark/tcpdump capture
+  (≤64 MB, first 5,000 frames kept); decoded frames join the unified
+  timeline with source `import`, can be bookmarked as PDF evidence and are
+  saved into the `.basnet` session. Clear-import button removes them.
+- **Hardware testing**: follow `docs/HARDWARE-TEST.md` (bench → site,
+  safety rules, expected results, record template). Until that passes on
+  real controllers/meters/switches/adapters, protocol support is
+  simulator-verified only — not claimed hardware-tested.

@@ -47,9 +47,7 @@ pub mod values;
 /// sign-off) + same-basename bundle/zip. UTC + offset stored.
 pub mod evidence;
 
-/// Optional passive IP network capture: detect Npcap (Windows) / libpcap
-/// (macOS/Linux) and guide install. Never bundle free Npcap without the
-/// required OEM/redistribution license.
-pub mod capture_driver {
-    pub const OPTIONAL: bool = true;
-}
+/// Slice 6: optional passive-capture driver detection (Npcap Windows /
+/// libpcap macOS+Linux, detect + guide install, never bundle free
+/// Npcap) + .pcap/.pcapng import decode into the frame timeline.
+pub mod capture_driver;
