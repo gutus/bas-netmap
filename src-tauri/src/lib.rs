@@ -1,10 +1,12 @@
 //! BAS NetMap Rust backend.
 //!
-//! Slice 2: real IP network discovery (any laptop interface — Ethernet,
-//! Wi-Fi, tethering/cellular, VPN, virtual/loopback), Safe Apply platform
-//! layer, loopback simulator responders. Serial capture, full health/
-//! advisor engine, PDF/session store arrive in later slices. Simulator
-//! data is always labelled; nothing here claims real-device verification.
+//! Slice 2: real IP network discovery (any laptop interface), Safe Apply
+//! platform layer, loopback simulator responders. Slice 3: serial port
+//! enumeration, listen-only capture + active-read polling, Modbus RTU /
+//! BACnet MS/TP / raw frame decoders, virtual serial bus simulator,
+//! pcapng export. Full health/advisor engine and PDF/session store
+//! arrive in later slices. Simulator data is always labelled; nothing
+//! here claims real-device verification.
 
 pub mod modules;
 
@@ -13,6 +15,10 @@ use modules::interfaces::{list_interfaces, NetInterface};
 use modules::netutil::ping_once;
 use modules::safe_apply::{
     current_os, execute_steps, plan_safe_apply, ConnectionSettings, SafeApplyPlan, StepResult,
+};
+use modules::serial::{
+    build_pcapng, list_serial_ports, start_capture, CaptureConfig, CaptureHandle, CaptureStats,
+    SerialPortInfo,
 };
 use modules::simulator::{Simulator, SimulatorInfo};
 use serde::Serialize;
@@ -33,7 +39,7 @@ fn app_info() -> AppInfo {
     AppInfo {
         name: "BAS NetMap".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        mode: "Slice 2 · IP network discovery + simulator".to_string(),
+        mode: "Slice 3 · IP discovery + serial capture + simulator".to_string(),
     }
 }
 
@@ -54,6 +60,7 @@ fn simulator_status() -> SimulatorStatus {
 pub struct AppState {
     simulator: Mutex<Option<Simulator>>,
     snapshot: Mutex<Option<ConnectionSettings>>,
+    capture: Mutex<Option<CaptureHandle>>,
 }
 
 #[tauri::command]
@@ -180,12 +187,86 @@ fn safe_restore(state: State<AppState>) -> Result<Vec<StepResult>, String> {
     Ok(execute_steps(&steps))
 }
 
+#[tauri::command]
+fn serial_ports() -> Vec<SerialPortInfo> {
+    list_serial_ports()
+}
+
+/// Start serial capture. Listen-only never transmits; active-read sends
+/// only Modbus FC3 polls / BACnet MS/TP Who-Is (UI confirms first).
+/// Frames stream to the UI as "serial-frame" + "serial-stats" events.
+#[tauri::command]
+fn serial_capture_start(
+    app: AppHandle,
+    state: State<AppState>,
+    config: CaptureConfig,
+) -> Result<CaptureStats, String> {
+    let mut guard = state.capture.lock().map_err(|e| e.to_string())?;
+    if let Some(old) = guard.take() {
+        old.stop();
+    }
+    let app2 = app.clone();
+    let sink: modules::serial::FrameSink = std::sync::Arc::new(move |frame, stats| {
+        let _ = app2.emit("serial-frame", frame);
+        let _ = app2.emit("serial-stats", stats);
+    });
+    let handle = start_capture(config, sink)?;
+    let stats = handle.stats(true);
+    *guard = Some(handle);
+    Ok(stats)
+}
+
+#[tauri::command]
+fn serial_capture_stop(state: State<AppState>) -> Result<CaptureStats, String> {
+    let mut guard = state.capture.lock().map_err(|e| e.to_string())?;
+    match guard.take() {
+        Some(handle) => {
+            handle.stop();
+            Ok(handle.stats(false))
+        }
+        None => Err("Capture was not running".into()),
+    }
+}
+
+/// Export captured frames as .pcapng (LINKTYPE_USER0) into the user's
+/// Downloads folder (or home). Returns the written path.
+#[tauri::command]
+fn export_pcapng(state: State<AppState>, filename: String) -> Result<String, String> {
+    let guard = state.capture.lock().map_err(|e| e.to_string())?;
+    let handle = guard
+        .as_ref()
+        .ok_or("No capture yet — start serial capture first, then export .pcapng")?;
+    let frames = handle.frames.lock().map_err(|e| e.to_string())?.clone();
+    if frames.is_empty() {
+        return Err("No frames captured yet".into());
+    }
+    let safe: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let safe = if safe.ends_with(".pcapng") { safe } else { format!("{safe}.pcapng") };
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "Could not find home folder".to_string())?;
+    let downloads = std::path::Path::new(&home).join("Downloads");
+    let dir = if downloads.is_dir() { downloads } else { std::path::PathBuf::from(home) };
+    let path = dir.join(&safe);
+    std::fs::write(&path, build_pcapng(&frames, &handle.label))
+        .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+    Ok(format!(
+        "Wrote {} frames to {} (LINKTYPE_USER0 serial frames; open in Wireshark)",
+        frames.len(),
+        path.display()
+    ))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             simulator: Mutex::new(None),
             snapshot: Mutex::new(None),
+            capture: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
@@ -198,7 +279,11 @@ pub fn run() {
             simulator_stop,
             safe_apply_plan,
             safe_apply_execute,
-            safe_restore
+            safe_restore,
+            serial_ports,
+            serial_capture_start,
+            serial_capture_stop,
+            export_pcapng
         ])
         .run(tauri::generate_context!())
         .expect("error while running BAS NetMap");

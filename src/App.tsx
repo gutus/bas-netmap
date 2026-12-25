@@ -10,6 +10,15 @@ import {
   type ScanResult,
   type SimulatorInfo,
 } from "./discovery";
+import {
+  frameTime,
+  groupFrames,
+  ipFramesFromScan,
+  type CaptureStats,
+  type DisplayFrame,
+  type FrameRecord,
+  type SerialPortInfo,
+} from "./serial";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const slug = (s: string) =>
@@ -45,7 +54,7 @@ export default function App() {
   const clock = useClock();
   const [open, setOpen] = useState(2);
   const [fieldMode, setFieldMode] = useState(false);
-  const [notice, setNotice] = useState("Simulator mode — sample data only. Switch to Real interface for a live IP scan (Slice 2).");
+  const [notice, setNotice] = useState("Simulator mode — sample data only. Start serial capture for the virtual RS-485 bus, or switch to Real interface for live IP + serial.");
   const [mode, setMode] = useState<"simulator" | "real">("simulator");
   const [interfaces, setInterfaces] = useState<NetInterface[]>([]);
   const [ifaceKey, setIfaceKey] = useState("");
@@ -62,7 +71,11 @@ export default function App() {
   const [area, setArea] = useState("Level 3 Plant Room");
   const [engineer, setEngineer] = useState("Gutus");
   const [eth, setEth] = useState({ iface: "Network interface", profile: "Private", mode: "Static IP", ip: "192.168.1.10", cidr: "/24", gateway: "192.168.1.1", dns: "", scan: "192.168.1.0/24", bacnetPort: "47808" });
-  const [ser, setSer] = useState({ port: "COM3 — USB-RS485", protocol: "Auto-detect", baud: "9600", format: "8N1", range: "1–32", mode: "Listen-only" });
+  const [ser, setSer] = useState({ port: "simulator", protocol: "Auto-detect", baud: "9600", format: "8N1", range: "1–32", mode: "Listen-only" });
+  const [serialPorts, setSerialPorts] = useState<SerialPortInfo[]>([]);
+  const [captureRunning, setCaptureRunning] = useState(false);
+  const [liveFrames, setLiveFrames] = useState<FrameRecord[]>([]);
+  const [serialStats, setSerialStats] = useState<CaptureStats | null>(null);
   const [presets, setPresets] = useState<string[]>([]);
   const [presetName, setPresetName] = useState("");
 
@@ -71,10 +84,13 @@ export default function App() {
   const activeFaults = FAULTS.filter((f) => faults[f.key]);
   const health = 100 - activeFaults.reduce((a, f) => a + f.deduction, 0);
   const ipScoreSim = Math.max(0, 87 - activeFaults.filter((f) => f.scope === "ip").reduce((a, f) => a + f.deduction, 0));
-  const displayHealth = scanResult ? scanResult.ip_score : health;
+  const serScoreLive = serialStats ? serialStats.score : null;
+  const displayHealth = serialStats
+    ? Math.round(((scanResult ? scanResult.ip_score : ipScoreSim) + serialStats.score) / 2)
+    : scanResult ? scanResult.ip_score : health;
   const displayIpScore = scanResult ? scanResult.ip_score : ipScoreSim;
   const displayHealthLabel = displayHealth >= 85 ? "GOOD" : displayHealth >= 65 ? "FAIR" : displayHealth >= 40 ? "POOR" : "CRITICAL";
-  const serScore = Math.max(0, 85 - activeFaults.filter((f) => f.scope === "serial").reduce((a, f) => a + f.deduction, 0));
+  const serScore = serScoreLive ?? Math.max(0, 85 - activeFaults.filter((f) => f.scope === "serial").reduce((a, f) => a + f.deduction, 0));
 
   // Section 2 state
   const [filter, setFilter] = useState("all");
@@ -89,7 +105,7 @@ export default function App() {
   // Section 3 state
   const [frameFilter, setFrameFilter] = useState("all");
   const [followLive, setFollowLive] = useState(true);
-  const [selectedFrame, setSelectedFrame] = useState(FRAMES[1]);
+  const [selectedFrame, setSelectedFrame] = useState<DisplayFrame | null>(null);
   const [bookmarks, setBookmarks] = useState<Set<string>>(new Set(["f2", "f3", "f5"]));
   const [checked, setChecked] = useState<Set<string>>(new Set(["a5", "a6"]));
 
@@ -115,7 +131,16 @@ export default function App() {
       "scan-progress",
       (e) => setScanProgress(`${e.payload.message} (${e.payload.done}/${e.payload.total})`),
     );
-    return () => { unlisten.then((f) => f()).catch(() => {}); };
+    invoke<SerialPortInfo[]>("serial_ports").then(setSerialPorts).catch(() => setSerialPorts([]));
+    const unFrame = listen<FrameRecord>("serial-frame", (e) =>
+      setLiveFrames((f) => [...f.slice(-999), e.payload]),
+    );
+    const unStats = listen<CaptureStats>("serial-stats", (e) => setSerialStats(e.payload));
+    return () => {
+      unlisten.then((f) => f()).catch(() => {});
+      unFrame.then((f) => f()).catch(() => {});
+      unStats.then((f) => f()).catch(() => {});
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -136,6 +161,74 @@ export default function App() {
 
   const logTimeline = (entries: string[]) =>
     setTimelineLog((t) => [...entries.map((e) => `${clock.time} · ${e}`), ...t].slice(0, 30));
+
+  async function refreshSerialPorts() {
+    try {
+      const list = await invoke<SerialPortInfo[]>("serial_ports");
+      setSerialPorts(list);
+      setNotice(list.length ? `Serial ports: ${list.map((p) => p.label).join(" · ")}` : "No serial ports detected — plug in a USB-RS485/RS232 adapter, then refresh.");
+    } catch {
+      setNotice("Serial port enumeration needs the Tauri desktop backend.");
+    }
+  }
+
+  async function toggleCapture() {
+    if (captureRunning) {
+      try {
+        const stats = await invoke<CaptureStats>("serial_capture_stop");
+        setSerialStats(stats);
+        setCaptureRunning(false);
+        logTimeline([`Serial capture stopped: ${stats.frames} frames, ${stats.errors} errors, bus load ${stats.bus_load_percent}%, serial health ${stats.score}`]);
+        setNotice(`Capture stopped — ${stats.frames} frames · ${stats.errors} errors · bus load ${stats.bus_load_percent}% · serial health ${stats.score}. Frames kept for review/export.`);
+      } catch (err) {
+        setCaptureRunning(false);
+        setNotice(`Stop capture: ${String(err)}`);
+      }
+      return;
+    }
+    const source = mode === "simulator" ? "simulator" : ser.port;
+    if (mode === "real" && source === "simulator") {
+      setNotice("Select a real serial port in Section 1 first (refresh ports), or use Simulator mode for the virtual bus.");
+      setOpen(1);
+      return;
+    }
+    if (ser.mode === "Active-read" && source !== "simulator") {
+      if (!window.confirm(`Active-read will transmit read-only polls (Modbus FC3 / BACnet Who-Is) on ${source}. Listen-only never transmits. Continue?`)) return;
+    }
+    try {
+      setLiveFrames([]);
+      setSerialStats(null);
+      const stats = await invoke<CaptureStats>("serial_capture_start", {
+        config: {
+          source,
+          protocol: ser.protocol === "Modbus RTU" ? "modbus" : ser.protocol === "BACnet MS/TP" ? "mstp" : ser.protocol === "Raw Hex/ASCII" ? "raw" : "auto",
+          baud: Number(ser.baud) || 9600,
+          format: ser.format,
+          range: ser.range,
+          mode: ser.mode === "Active-read" ? "active-read" : "listen-only",
+          utc_offset_min: -new Date().getTimezoneOffset(),
+          faults: activeFaults.map((f) => f.key),
+        },
+      });
+      setSerialStats(stats);
+      setCaptureRunning(true);
+      setOpen(3);
+      logTimeline([`Serial capture started: ${stats.label}`]);
+      setNotice(`Capture running — ${stats.label}. ${ser.mode === "Listen-only" ? "Listen-only: passive, never transmits." : "Active-read: read-only polls only."}`);
+    } catch (err) {
+      setNotice(`Capture failed: ${String(err)}`);
+    }
+  }
+
+  async function exportPcapng() {
+    try {
+      const msg = await invoke<string>("export_pcapng", { filename: baseName });
+      logTimeline([msg]);
+      setNotice(msg);
+    } catch (err) {
+      setNotice(`.pcapng export: ${String(err)}`);
+    }
+  }
 
   async function startScan() {
     setOpen(2);
@@ -289,8 +382,30 @@ export default function App() {
         };
       })
     : [];
-  const allDevices: Device[] = scanResult
-    ? [...scannedDevices, ...(mode === "simulator" ? DEVICES.filter((d) => d.zone === "serial") : [])]
+  const serialDevices: Device[] = serialStats
+    ? serialStats.devices.map((d, idx) => ({
+        id: `serial-${d.key}`,
+        name: d.silent ? `${d.name} SILENT` : d.name,
+        sub: `${d.protocol}${d.silent ? " · no response" : ""}`,
+        health: d.health,
+        x: serialStats.devices.length === 1 ? 50 : 13 + (idx * 74) / Math.max(1, serialStats.devices.length - 1),
+        y: 84,
+        zone: "serial" as const,
+        protocols: ["serial", d.protocol.includes("MS/TP") ? "mstp" : "modbus"],
+        detail: `${d.detail} · serial-only, no IP/web server · ${serialStats.label}`,
+        web: [],
+      }))
+    : [];
+  const allDevices: Device[] = scanResult || serialStats
+    ? [
+        ...scannedDevices,
+        ...(serialStats
+          ? serialDevices
+          : mode === "simulator"
+            ? DEVICES.filter((d) => d.zone === "serial")
+            : []),
+        ...(!scanResult && serialStats ? DEVICES.filter((d) => d.zone === "ip") : []),
+      ]
     : DEVICES;
   const visibleDevices = allDevices.filter((d) => {
     if (!scanResult && d.fault && !faults[d.fault] && d.id === "unknown") return false;
@@ -299,22 +414,57 @@ export default function App() {
     return d.protocols.includes(filter);
   });
 
-  const visibleFrames = FRAMES.filter((f) => {
-    if (f.fault && !faults[f.fault]) return false;
+  const ipFrames = scanResult ? ipFramesFromScan(scanResult, -new Date().getTimezoneOffset()) : [];
+  const hasLiveFrames = liveFrames.length > 0 || ipFrames.length > 0;
+  const sampleDisplay: DisplayFrame[] = FRAMES.filter((f) => !f.fault || faults[f.fault]).map((f) => ({
+    id: f.id,
+    ts_utc_ms: Date.now(),
+    utc_offset_min: -new Date().getTimezoneOffset(),
+    source: "simulator",
+    protocol: f.proto,
+    filter: f.filter,
+    summary: f.info,
+    error: f.error,
+    group_key: f.id,
+    decode: f.decode,
+    hex: f.hex,
+    explain: f.explain,
+    count: f.grouped ? Number(f.grouped.match(/×(\d+)/)?.[1] ?? 1) : 1,
+    first_ms: Date.now(),
+    last_ms: Date.now(),
+  }));
+  const allDisplayFrames = hasLiveFrames ? groupFrames([...ipFrames, ...liveFrames]) : sampleDisplay;
+  const visibleFrames = allDisplayFrames.filter((f) => {
     if (frameFilter === "all") return true;
     if (frameFilter === "errors") return f.error;
     return f.filter === frameFilter;
   });
+  const shownFrame = selectedFrame && visibleFrames.some((f) => f.group_key === selectedFrame.group_key)
+    ? visibleFrames.find((f) => f.group_key === selectedFrame.group_key)!
+    : visibleFrames[0];
 
-  const advisorItems = scanResult
-    ? scanResult.advisor.map((a, i) => ({
-        id: `scan-a${i}`,
-        priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
-        text: a.text,
-        gain: a.gain,
-        frameId: undefined as string | undefined,
-      }))
-    : ADVISOR.filter((a) => !a.fault || faults[a.fault]);
+  const advisorItems = [
+    ...(serialStats
+      ? serialStats.advisor.map((a, i) => ({
+          id: `serial-a${i}`,
+          priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+          text: a.text,
+          gain: a.gain,
+          frameId: undefined as string | undefined,
+        }))
+      : []),
+    ...(scanResult
+      ? scanResult.advisor.map((a, i) => ({
+          id: `scan-a${i}`,
+          priority: a.priority as "CRITICAL" | "HIGH" | "MEDIUM" | "LOW",
+          text: a.text,
+          gain: a.gain,
+          frameId: undefined as string | undefined,
+        }))
+      : serialStats
+        ? []
+        : ADVISOR.filter((a) => !a.fault || faults[a.fault]).map((a) => ({ ...a, frameId: a.frameId as string | undefined }))),
+  ];
   const advisorDone = advisorItems.filter((a) => checked.has(a.id)).length;
   const advisorGain = advisorItems.filter((a) => !checked.has(a.id)).reduce((s, a) => s + a.gain, 0);
   const completeness = signed ? 100 : 92;
@@ -381,7 +531,8 @@ export default function App() {
         <button className="btn primary" disabled={scanning} onClick={startScan}>{scanning ? "⏳ Scanning…" : "▶ Start scan / Rescan"}</button>
         <button className={`btn ${mode === "simulator" ? "on" : ""}`} onClick={() => { setMode("simulator"); setScanResult(null); setNotice("Simulator mode — sample data + loopback virtual devices only."); }}>🧪 Simulator</button>
         <button className={`btn ${mode === "real" ? "on" : ""}`} onClick={() => { setMode("real"); setScanResult(null); setNotice(selectedIface ? `Real interface mode: ${interfaceLabel(selectedIface)}. Start scan probes only the selected interface/range, read-only.` : "Real interface mode — no interface detected yet (desktop app required)."); }}>🌐 Real interface</button>
-        <button className="btn" onClick={() => setNotice("Watch mode ON (simulator). Real watch/alerts: Slice 2+.")}>👁 Watch mode ON</button>
+        <button className={`btn ${captureRunning ? "danger" : ""}`} onClick={toggleCapture}>{captureRunning ? "■ Stop serial capture" : "⏺ Serial capture"}</button>
+        <button className="btn" onClick={() => setNotice("Watch mode ON (simulator). Real watch/alerts: later slice.")}>👁 Watch mode ON</button>
         <button className="btn" onClick={() => { setOpen(4); setNotice("Compare last session: see session library in Section 4 (simulator data)."); }}>⇄ Compare last session</button>
         <button className={`btn ${fieldMode ? "on" : ""}`} onClick={() => setFieldMode(!fieldMode)}>🤚 Field mode {fieldMode ? "ON" : "OFF"}</button>
         <button className="btn" onClick={() => { setOpen(4); setNotice("PDF evidence export arrives in Slice 5. Preview + filename + signature work now."); }}>📄 Export PDF evidence</button>
@@ -459,7 +610,22 @@ export default function App() {
                 <label>BACnet/IP UDP port<input value={eth.bacnetPort} onChange={(e) => setEth({ ...eth, bacnetPort: e.target.value })} /></label>
               </div>
               <div className="card"><b className="t">Serial setup</b>
-                <label>Adapter / COM port<select value={ser.port} onChange={(e) => setSer({ ...ser, port: e.target.value })}><option>COM3 — USB-RS485</option><option>COM4 — USB-RS232</option><option>TCP serial gateway…</option></select></label>
+                <label>Adapter / COM port (auto-detected)
+                  <select value={mode === "simulator" ? "simulator" : ser.port} onChange={(e) => setSer({ ...ser, port: e.target.value })}>
+                    {mode === "simulator" && <option value="simulator">🧪 SIMULATOR virtual serial bus</option>}
+                    {mode === "real" && serialPorts.length === 0 && <option value="simulator">No serial port detected — plug adapter + refresh</option>}
+                    {serialPorts.map((port) => (
+                      <option key={port.name} value={port.name}>{port.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <div className="chips">
+                  <button className="chipBtn" onClick={refreshSerialPorts}>↻ Refresh ports</button>
+                  <button className={`chipBtn ${captureRunning ? "danger" : ""}`} onClick={toggleCapture}>
+                    {captureRunning ? "■ Stop capture" : mode === "simulator" ? "▶ Start simulator capture" : "▶ Start capture"}
+                  </button>
+                </div>
+                {serialStats && <div className="small">{serialStats.label} · {serialStats.frames} frames · {serialStats.errors} errors · bus load {serialStats.bus_load_percent}% · serial health {serialStats.score}</div>}
                 <label>Protocol<select value={ser.protocol} onChange={(e) => setSer({ ...ser, protocol: e.target.value })}><option>Auto-detect</option><option>Modbus RTU</option><option>BACnet MS/TP</option><option>Raw Hex/ASCII</option></select></label>
                 <label>Baud rate<select value={ser.baud} onChange={(e) => setSer({ ...ser, baud: e.target.value })}>{["9600", "19200", "38400", "57600", "115200"].map((b) => <option key={b}>{b}</option>)}</select></label>
                 <label>Data / parity / stop<select value={ser.format} onChange={(e) => setSer({ ...ser, format: e.target.value })}><option>8N1</option><option>8E1</option><option>8O1</option></select></label>
@@ -467,7 +633,7 @@ export default function App() {
                 <div className="kv"><span>Mode</span><b>
                   <button className={`chipBtn ${ser.mode === "Listen-only" ? "on" : ""}`} onClick={() => setSer({ ...ser, mode: "Listen-only" })}>Listen-only</button>{" "}
                   <button className={`chipBtn ${ser.mode === "Active-read" ? "on" : ""}`} onClick={() => setSer({ ...ser, mode: "Active-read" })}>Active-read</button></b></div>
-                <div className="small">Listen-only is the passive default and never transmits. Active-read is read-only. Real serial capture: Slice 3.</div>
+                <div className="small">Listen-only is the passive default and never transmits. Active-read transmits read-only polls only (Modbus FC3 / BACnet Who-Is) after confirmation — no write functions exist.</div>
               </div>
             </div>
             <div className="card"><b className="t">Simulator fault injection</b>
@@ -503,20 +669,24 @@ export default function App() {
                 <div className="grow">
                   <b className="t">♥ Communication health index</b>
                   IP Network <b>{displayIpScore}</b><div className="bar"><i style={{ width: `${displayIpScore}%` }} /></div>
-                  Serial RS-485 <b>{mode === "real" && scanResult ? "—" : serScore}</b><div className="bar"><i className="amber" style={{ width: `${mode === "real" && scanResult ? 0 : serScore}%` }} /></div>
+                  Serial RS-485 <b>{mode === "real" && scanResult && !serialStats ? "—" : serScore}</b><div className="bar"><i className="amber" style={{ width: `${mode === "real" && scanResult && !serialStats ? 0 : serScore}%` }} /></div>
                   <div className="small">{scanResult
-                    ? `Confidence <b>${scanResult.confidence}</b> — ${scanResult.devices.length} devices · ${scanResult.scanned_hosts} hosts scanned${scanResult.avg_latency_ms != null ? ` · avg latency ${scanResult.avg_latency_ms.toFixed(1)} ms` : ""}${mode === "real" ? " · serial not captured yet (Slice 3)" : " · serial sample"}`
-                    : "Confidence High — 1,284 frames · 13 devices · 18 min capture (simulator)"}</div>
+                    ? `Confidence ${scanResult.confidence} — ${scanResult.devices.length} IP devices · ${scanResult.scanned_hosts} hosts scanned${scanResult.avg_latency_ms != null ? ` · avg latency ${scanResult.avg_latency_ms.toFixed(1)} ms` : ""}${serialStats ? ` · serial ${serialStats.frames} frames` : mode === "real" ? " · serial not captured yet" : " · serial sample"}`
+                    : serialStats
+                      ? `Serial capture ${captureRunning ? "LIVE" : "stopped"} — ${serialStats.frames} frames · ${serialStats.devices.length} serial devices · ${serialStats.duration_s.toFixed(0)}s · ${serialStats.label}`
+                      : "Confidence High — sample topology (simulator). Start serial capture for live frames."}</div>
                 </div>
               </div></div>
               <div className="card"><b className="t">Why this score? Deduction waterfall</b>
                 <div className="kv"><span>Start</span><b>100</b></div>
-                {scanResult
-                  ? scanResult.deductions.map((d) => (
-                      <div className="kv" key={d.label}><span>{d.label} <span className="small">({d.evidence})</span></span><b>−{d.points}</b></div>
+                {scanResult || serialStats
+                  ? [...(scanResult?.deductions ?? []), ...(serialStats?.deductions ?? [])].map((d, i) => (
+                      <div className="kv" key={`${d.label}-${i}`}><span>{d.label} <span className="small">({d.evidence})</span></span><b>−{d.points}</b></div>
                     ))
                   : activeFaults.map((f) => <div className="kv" key={f.key}><span>{f.label}</span><b>−{f.deduction}</b></div>)}
-                {(scanResult ? scanResult.deductions.length === 0 : activeFaults.length === 0) && (
+                {((scanResult || serialStats)
+                  ? (scanResult?.deductions.length ?? 0) + (serialStats?.deductions.length ?? 0) === 0
+                  : activeFaults.length === 0) && (
                   <div className="kv"><span>No deductions</span><b>−0</b></div>
                 )}
                 <div className="kv"><span>Result</span><b>{displayHealth} {displayHealthLabel}</b></div>
@@ -528,13 +698,13 @@ export default function App() {
                   <div className="kv"><span>Response speed / latency</span><b>18 ms avg</b></div>
                   <div className="kv"><span>Jitter / stability</span><b>±6 ms</b></div>
                   <div className="kv"><span>Packet / frame loss</span><b>2.1%</b></div>
-                  <div className="kv"><span>CRC / framing errors</span><b>{faults.crc ? 3 : 0}</b></div>
+                  <div className="kv"><span>CRC / framing errors</span><b>{serialStats ? serialStats.devices.reduce((a, d) => a + d.errors, 0) : faults.crc ? 3 : 0}</b></div>
                 </div>
                 <div>
-                  <div className="kv"><span>Timeouts / no response</span><b>{faults.silentSlave ? 14 : 0}</b></div>
-                  <div className="kv"><span>Exceptions / retries</span><b>{faults.vfdException ? 5 : 0}</b></div>
-                  <div className="kv"><span>Bus / network load</span><b>38%</b></div>
-                  <div className="kv"><span>Device availability</span><b>{faults.silentSlave ? "11 / 13" : "12 / 13"}</b></div>
+                  <div className="kv"><span>Timeouts / no response</span><b>{serialStats ? serialStats.devices.filter((d) => d.silent).length : faults.silentSlave ? 14 : 0}</b></div>
+                  <div className="kv"><span>Exceptions / retries</span><b>{serialStats ? serialStats.advisor.filter((a) => a.text.startsWith("Exceptions")).length : faults.vfdException ? 5 : 0}</b></div>
+                  <div className="kv"><span>Bus / network load</span><b>{serialStats ? `${serialStats.bus_load_percent}%` : "38%"}</b></div>
+                  <div className="kv"><span>Device availability</span><b>{serialStats ? `${serialStats.devices.filter((d) => !d.silent).length} / ${serialStats.devices.length} serial` : faults.silentSlave ? "11 / 13" : "12 / 13"}</b></div>
                 </div>
               </div>
             </div>
@@ -545,7 +715,7 @@ export default function App() {
             </div>
             <div className="map">
               <div className="zone zoneEth"><span>IP NETWORK{scanResult ? ` · ${scanResult.scan_range}` : ""} · BACnet/IP + Modbus TCP {selectedIface ? `· ${selectedIface.icon} ${selectedIface.kind_label}` : ""}</span></div>
-              <div className="zone zoneSer"><span>RS-485 SERIAL BUS · Modbus RTU · LISTEN-ONLY</span></div>
+              <div className="zone zoneSer"><span>RS-485 SERIAL BUS · {ser.protocol} · {ser.baud} {ser.format} · {ser.mode.toUpperCase()}{serialStats ? ` · load ${serialStats.bus_load_percent}%` : ""}</span></div>
               <svg className="links" viewBox="0 0 1000 360" preserveAspectRatio="none">
                 <line x1="500" y1="105" x2="170" y2="105" stroke="#38bdf8" strokeWidth="3" />
                 <line x1="500" y1="105" x2="830" y2="105" stroke="#38bdf8" strokeWidth="3" />
@@ -564,7 +734,7 @@ export default function App() {
             <div className="small">Solid = SNMP-confirmed cabling · faded dashed = inferred · red dashed = problem · health colour + score on every device · link-type icon per device. Click a device. {scanResult ? (scanResult.simulator ? "Simulator loopback topology + serial sample zone." : "Discovered topology — links inferred until SNMP/LLDP confirms ports.") : "Simulator sample topology."}</div>
             {scanResult && scanResult.warnings.length > 0 && <div className="small">⚠ {scanResult.warnings.join(" ")}</div>}
             {simInfo && mode === "simulator" && <div className="small">Loopback simulator running: BACnet/IP UDP {simInfo.bacnet_port} · Modbus TCP {simInfo.modbus_port} · instance {simInfo.bacnet_instance} — {simInfo.label}</div>}
-            {mode === "real" && scanResult && <div className="small">RS-485 zone empty in real mode — serial capture arrives in Slice 3 (listen-only default).</div>}
+            {mode === "real" && !serialStats && <div className="small">RS-485 zone empty — select a serial port in Section 1 and Start capture (listen-only default, never transmits).</div>}
             <div className="grid">
               <div className="card"><b className="t">{device.name} · health {device.health}</b>
                 {device.detail}
@@ -628,29 +798,47 @@ export default function App() {
 
       {/* ---------- Section 3 ---------- */}
       <section className={`sec ${open === 3 ? "open" : ""}`}>
-        {sectionHead(3, "Capture Frames + Troubleshooter Advisor", "Unified timeline · grouped errors · decode · checklist", `${visibleFrames.filter((f) => f.error).length} errors`)}
+        {sectionHead(3, "Capture Frames + Troubleshooter Advisor", "Unified IP + serial timeline · grouped errors · decode · checklist", captureRunning ? `● LIVE · ${serialStats?.errors ?? 0} errors` : `${visibleFrames.filter((f) => f.error).length} errors`)}
         {open === 3 && (
           <div className="body">
             <div className="chips">
-              <button className="chipBtn" onClick={() => setNotice("Simulator capture stopped. Real capture: Slice 2–3; passive IP capture needs optional Npcap/libpcap.")}>■ Stop capture</button>
+              <button className={`chipBtn ${captureRunning ? "danger" : ""}`} onClick={toggleCapture}>{captureRunning ? "■ Stop capture" : "▶ Start capture"}</button>
               {[["all", "All"], ["errors", "Errors only"], ["bacnet", "BACnet/IP"], ["modbus", "Modbus RTU"], ["mstp", "BACnet MS/TP"], ["unknown", "Unknown"]].map(([v, l]) => (
                 <button key={v} className={`chipBtn ${frameFilter === v ? "on" : ""}`} onClick={() => setFrameFilter(v)}>{l}</button>
               ))}
               <button className={`chipBtn ${followLive ? "on" : ""}`} onClick={() => setFollowLive(!followLive)}>Follow live {followLive ? "●" : "○"}</button>
-              <button className="chipBtn" onClick={() => setNotice(".pcapng export arrives in Slice 5 (evidence bundle).")}>Export .pcapng</button>
+              <button className="chipBtn" onClick={exportPcapng}>Export .pcapng</button>
             </div>
-            <div className="small">1,284 frames · {visibleFrames.filter((f) => f.error).length} errors shown · bus load 38% · ★ {bookmarks.size} bookmarked · repeated errors grouped with count + first/last time · simulator frames</div>
+            <div className="small">
+              {hasLiveFrames
+                ? `${liveFrames.length + ipFrames.length} frames (${liveFrames.length} serial · ${ipFrames.length} IP discovery) · ${visibleFrames.filter((f) => f.error).length} error groups shown · bus load ${serialStats?.bus_load_percent ?? 0}% · ★ ${bookmarks.size} bookmarked · repeated errors grouped with count + first/last · ${serialStats?.label ?? "IP discovery frames"}`
+                : `Sample frames · ★ ${bookmarks.size} bookmarked · repeated errors grouped · Start capture for live ${mode === "simulator" ? "virtual bus" : "serial"} frames`}
+              {captureRunning && !followLive ? " · follow-live OFF (new frames still captured)" : ""}
+            </div>
             <div className="card">
+              {visibleFrames.length === 0 && <div className="small">No frames match this filter yet.</div>}
               {visibleFrames.map((f) => (
-                <div className={`frame ${selectedFrame.id === f.id ? "selFrame" : ""}`} key={f.id} onClick={() => setSelectedFrame(f)}>
-                  <span>{f.time}</span>
-                  <span><span className={f.error ? "err" : "ok"}>{f.proto}</span> {f.info}{f.grouped ? ` · ${f.grouped}` : ""}</span>
-                  <button className="star" title="Bookmark as PDF evidence" onClick={(e) => { e.stopPropagation(); const b = new Set(bookmarks); b.has(f.id) ? b.delete(f.id) : b.add(f.id); setBookmarks(b); }}>
-                    {bookmarks.has(f.id) ? "★" : "☆"}
+                <div className={`frame ${shownFrame?.group_key === f.group_key ? "selFrame" : ""}`} key={f.group_key} onClick={() => setSelectedFrame(f)}>
+                  <span>{frameTime(f.last_ms)}</span>
+                  <span>
+                    <span className={f.error ? "err" : "ok"}>{f.protocol}</span> {f.summary}
+                    {f.count > 1 ? ` · ×${f.count} · first ${frameTime(f.first_ms)} · last ${frameTime(f.last_ms)}` : ""}
+                    {f.source === "simulator" ? " · SIM" : ""}
+                  </span>
+                  <button className="star" title="Bookmark as PDF evidence" onClick={(e) => { e.stopPropagation(); const b = new Set(bookmarks); b.has(f.group_key) ? b.delete(f.group_key) : b.add(f.group_key); setBookmarks(b); }}>
+                    {bookmarks.has(f.group_key) ? "★" : "☆"}
                   </button>
                 </div>
               ))}
-              <div className="small"><b>Decode:</b> {selectedFrame.decode}<br /><span className="mono">Raw hex: {selectedFrame.hex}</span><br /><b>Explain this frame:</b> {selectedFrame.explain}</div>
+              {shownFrame && (
+                <div className="small">
+                  <b>Decode:</b> {shownFrame.decode}
+                  {shownFrame.count > 1 ? ` · grouped ×${shownFrame.count}, first ${frameTime(shownFrame.first_ms)}, last ${frameTime(shownFrame.last_ms)}` : ""}
+                  <br /><span className="mono">Raw hex: {shownFrame.hex}</span>
+                  <br /><b>Explain this frame:</b> {shownFrame.explain}
+                  <br />Captured {new Date(shownFrame.ts_utc_ms).toISOString()} UTC · offset {shownFrame.utc_offset_min >= 0 ? "+" : ""}{shownFrame.utc_offset_min} min · source {shownFrame.source}
+                </div>
+              )}
             </div>
             <div className="card"><b className="t">Troubleshooter advisor checklist · progress {advisorDone}/{advisorItems.length} · estimated health gain +{advisorGain}</b>
               {advisorItems.map((a) => (
@@ -658,7 +846,7 @@ export default function App() {
                   <input type="checkbox" checked={checked.has(a.id)} onChange={() => { const c = new Set(checked); c.has(a.id) ? c.delete(a.id) : c.add(a.id); setChecked(c); }} />
                   <span>
                     <span className={a.priority === "CRITICAL" ? "crit" : a.priority === "HIGH" ? "high" : ""}>{a.priority}</span> {a.text} <span className="small">(+{a.gain} health)</span>
-                    {a.frameId && <button className="linkBtn" onClick={(e) => { e.preventDefault(); const f = FRAMES.find((x) => x.id === a.frameId); if (f) setSelectedFrame(f); }}>evidence frame ★</button>}
+                    {a.frameId && <button className="linkBtn" onClick={(e) => { e.preventDefault(); const f = allDisplayFrames.find((x) => x.group_key === a.frameId); if (f) { setFrameFilter("all"); setSelectedFrame(f); } }}>evidence frame ★</button>}
                   </span>
                 </label>
               ))}
@@ -666,7 +854,7 @@ export default function App() {
                 <div className="small"><b>Session timeline</b><br />{timelineLog.slice(0, 8).map((t, i) => <span key={i}>{t}<br /></span>)}</div>
               )}
               <div className="chips">
-                <button className="chipBtn" onClick={() => setNotice(scanResult ? "Retest: run Start scan again after fixes to re-poll and update health (targeted retest: Slice 4)." : "Simulator retest: fixed items re-polled, health updated from fault toggles. Real retest: Slice 4.")}>↻ Retest after fixes</button>
+                <button className="chipBtn" onClick={() => setNotice("Retest: tick fixed items, then Start capture / Start scan again to re-poll and update health (targeted retest engine: Slice 4).")}>↻ Retest after fixes</button>
                 <button className="chipBtn" onClick={() => setOpen(4)}>Continue to PDF evidence →</button>
               </div>
               <div className="small">Retest re-polls only fixed items and updates health. Clicking evidence jumps to its frame.</div>
