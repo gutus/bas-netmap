@@ -5,7 +5,7 @@ scan the connected IP network (any laptop interface) + serial network, visualize
 communication health, follow a troubleshooter advisor checklist, and export
 PDF evidence with an auto timeline-based filename.
 
-**Status: Slice 4 — health + advisor** (on top of Slice 3 serial capture
+**Status: Slice 5 — PDF evidence + sessions** (on top of Slice 4 health + advisor, Slice 3 serial capture
 and Slice 2 IP discovery). Rust health engine: overall 0–100 + IP Network /
 Serial subscores, confidence from frames/devices/duration, deduction
 waterfall with evidence refs, parameters (response avg/p95, jitter, loss,
@@ -46,8 +46,7 @@ from scan evidence, real Ping and Open web UI, and the Safe Apply +
 Auto-Restore platform layer (Windows netsh/PowerShell incl. Public/Private,
 macOS networksetup, Linux nmcli; dry-run plan + IP-conflict guard first).
 Loopback simulator responders (virtual BACnet/IP + Modbus TCP) back the
-clearly labelled simulator scan mode and integration tests. Full
-health/advisor engine and PDF/session store arrive in later slices.
+clearly labelled simulator scan mode and integration tests. 
 Real-device behaviour is not claimed verified until bench/site hardware
 testing.
 
@@ -112,8 +111,8 @@ Per OS notes:
 1. **Shell/UI + simulator mode + repo/CI** (merged, PR #1)
 2. **IP network discovery/topology, Ping/Open web UI real, Safe Apply platform layer** (merged, PR #2)
 3. **Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode, pcapng** (merged, PR #3)
-4. **Health engine + advisor rules + retest + watch + live values + IP tools/SNMP** ← this slice
-5. PDF evidence + signature + bundle + session store/compare/trend
+4. **Health engine + advisor rules + retest + watch + live values + IP tools/SNMP** (merged, PR #4)
+5. **PDF evidence + signature + bundle + session store/compare/trend** ← this slice
 6. Packaging, signing, bench/site hardware verification
 
 ## Testing approach
@@ -159,7 +158,7 @@ missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
   BACnet MS/TP Who-Is; timeouts are flagged per slave.
 - **Export .pcapng** writes captured serial frames to Downloads
   (LINKTYPE_USER0 with per-packet protocol/summary comments) for
-  Wireshark. The full evidence bundle arrives in Slice 5.
+  Wireshark. The full evidence bundle is Slice 5 (below).
 - Linux: user may need `dialout` group for /dev/ttyUSB* access.
 
 ## Slice 4 usage
@@ -189,3 +188,29 @@ missing. Free Npcap is **not** bundled (redistribution needs an OEM license).
   no credential handling (web UI login stays in the browser).
 - Unmanaged-switch topology is inferred; SNMP/LLDP confirms switch ports.
 - Health score is a comparison index, not an absolute standard.
+
+## Slice 5 usage
+
+- **Sessions**: Save/autosave writes `.basnet` (SQLite, WAL, schema v1) to
+  `Documents/BAS NetMap/Sessions/sessionNNN.basnet` — meta/settings/devices/
+  frames/health snapshots/advisor+tick state/notes+photo originals/timeline/
+  signature. Autosave is debounced during scan/capture/watch. Session
+  library (Section 4) reopens offline (LIVE vs OFFLINE labelled), compares
+  new/disappeared/changed/IP-changed + health delta, and shows health trend.
+- **PDF evidence**: 5 pages — cover/health/executive summary + QR, deduction
+  waterfall + vector topology, inventory, bookmarked frames + checklist +
+  notes/photos, auto timeline + signature-only sign-off (draw or upload
+  image; **no camera-photo sign-off**). SHA-256 footer on every page; hash =
+  canonical JSON evidence payload (photo hashes included, image bytes
+  excluded), QR payload `BASNETMAP1|session=…|health=…|sha256=…|file=…`.
+  Report types, include toggles, completeness meter (missing signature warns,
+  export still possible), auto filename from session/area/engineer/health/
+  type/number with device-local datetime; timezone + UTC offset printed.
+- **Bundle**: same base name `.pdf/.basnet/.pcapng/.csv` filed under
+  `Documents/BAS NetMap/Evidence/YYYY/MM/Site/` plus one `.zip`.
+- **Notes/photos**: tagged device notes with before/after photo attach;
+  originals stored in `.basnet`, thumbnails embedded in PDF.
+- Dependencies (latest stable checked 2026-12-25): rusqlite 0.44 (bundled
+  SQLite), sha2 0.11, qrcode 0.15, zip 9.10, base64 0.23. PDF is written by
+  a small vector writer in `evidence.rs` (printpdf-equivalent for this fixed
+  layout; uncompressed streams keep evidence text inspectable).

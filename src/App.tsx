@@ -27,6 +27,18 @@ import {
   type SnmpResult,
   type SubnetInfo,
 } from "./health";
+import {
+  canvasToRaw,
+  fileToB64,
+  fileToThumb,
+  type BundleResult,
+  type CompareResult,
+  type Completeness,
+  type NoteRecord,
+  type SessionData,
+  type SessionSummary,
+  type Signature,
+} from "./session";
 
 const pad = (n: number) => String(n).padStart(2, "0");
 const slug = (s: string) =>
@@ -89,16 +101,17 @@ export default function App() {
 
   // Simulator faults / health
   const [analysis, setAnalysis] = useState<Analysis | null>(null);
+  const [loadedHealth, setLoadedHealth] = useState<number | null>(null);
   const [faults, setFaults] = useState<Record<FaultKey, boolean>>({ silentSlave: true, crc: true, vfdException: true, unknown: true });
   const activeFaults = FAULTS.filter((f) => faults[f.key]);
   const health = 100 - activeFaults.reduce((a, f) => a + f.deduction, 0);
   const ipScoreSim = Math.max(0, 87 - activeFaults.filter((f) => f.scope === "ip").reduce((a, f) => a + f.deduction, 0));
   const serScoreLive = serialStats ? serialStats.score : null;
-  const displayHealth = analysis
+  const displayHealth = loadedHealth ?? (analysis
     ? analysis.health.overall
     : serialStats
       ? Math.round(((scanResult ? scanResult.ip_score : ipScoreSim) + serialStats.score) / 2)
-      : scanResult ? scanResult.ip_score : health;
+      : scanResult ? scanResult.ip_score : health);
   const displayIpScore = analysis?.health.ip_score ?? (scanResult ? scanResult.ip_score : ipScoreSim);
   const displayHealthLabel = displayHealth >= 85 ? "GOOD" : displayHealth >= 65 ? "FAIR" : displayHealth >= 40 ? "POOR" : "CRITICAL";
   const serScore = analysis?.health.serial_score ?? serScoreLive ?? Math.max(0, 85 - activeFaults.filter((f) => f.scope === "serial").reduce((a, f) => a + f.deduction, 0));
@@ -111,7 +124,8 @@ export default function App() {
   const [pinging, setPinging] = useState(false);
   const [webMsg, setWebMsg] = useState("");
   const [note, setNote] = useState("");
-  const [notes, setNotes] = useState<string[]>([]);
+  const [noteTag, setNoteTag] = useState("Observation");
+  const [notes, setNotes] = useState<NoteRecord[]>([]);
 
   // Section 3 state
   const [frameFilter, setFrameFilter] = useState("all");
@@ -159,6 +173,20 @@ export default function App() {
   const [signed, setSigned] = useState(false);
   const sigRef = useRef<HTMLCanvasElement>(null);
   const drawing = useRef(false);
+  // Slice 5 session/evidence state
+  const [sessionNumber, setSessionNumber] = useState(3);
+  const [sessionLive, setSessionLive] = useState(true);
+  const [autosaveState, setAutosaveState] = useState("autosave ready");
+  const [library, setLibrary] = useState<SessionSummary[]>([]);
+  const [trendLib, setTrendLib] = useState<{ number: number; health: number }[]>([]);
+  const [compareResult, setCompareResult] = useState<CompareResult | null>(null);
+  const [bundle, setBundle] = useState<BundleResult | null>(null);
+  const [evidenceInfo, setEvidenceInfo] = useState<Completeness | null>(null);
+  const [sigStrokes, setSigStrokes] = useState<[number, number][][]>([]);
+  const [sigImage, setSigImage] = useState<Signature["image"]>(null);
+  const [loadedDevices, setLoadedDevices] = useState<SessionData["devices"] | null>(null);
+  const [loadedFrames, setLoadedFrames] = useState<SessionData["frames"] | null>(null);
+  const sessionCreated = useRef(Date.now());
 
   useEffect(() => {
     invoke<{ name: string; version: string; mode: string }>("app_info")
@@ -652,8 +680,8 @@ export default function App() {
   }, [pinging, device, scanResult]);
 
   const baseName = useMemo(
-    () => `${clock.stamp}_${slug(sessionName)}_${slug(area)}_${slug(engineer)}_Health${displayHealth}_${reportType}_Session003`,
-    [clock.stamp, sessionName, area, engineer, displayHealth, reportType],
+    () => evidenceInfo?.base_name ?? `${clock.stamp}_${slug(sessionName)}_${slug(area)}_${slug(engineer)}_Health${displayHealth}_${reportType}_Session${String(sessionNumber).padStart(3, "0")}`,
+    [clock.stamp, sessionName, area, engineer, displayHealth, reportType, sessionNumber, evidenceInfo],
   );
 
   const linkIcon = selectedIface?.icon ?? "🌐";
@@ -691,7 +719,14 @@ export default function App() {
         web: [],
       }))
     : [];
-  const allDevices: Device[] = scanResult || serialStats
+  const allDevices: Device[] = loadedDevices
+    ? loadedDevices.map((d) => ({
+        id: d.key, name: d.name, sub: `${d.ip ?? d.protocol} · ${d.link}`, health: d.health,
+        x: d.x, y: d.y, zone: d.zone as "ip" | "serial",
+        protocols: [d.zone, d.protocol.toLowerCase().includes("bacnet") ? "bacnet" : "modbus"],
+        ip: d.ip ?? undefined, detail: d.detail, web: [],
+      }))
+    : scanResult || serialStats
     ? [
         ...scannedDevices,
         ...(serialStats
@@ -728,7 +763,9 @@ export default function App() {
     first_ms: Date.now(),
     last_ms: Date.now(),
   }));
-  const allDisplayFrames = hasLiveFrames ? groupFrames([...ipFrames, ...liveFrames]) : sampleDisplay;
+  const allDisplayFrames = loadedFrames
+    ? groupFrames(loadedFrames.map((f) => ({ ...f, raw: undefined })) as unknown as FrameRecord[])
+    : hasLiveFrames ? groupFrames([...ipFrames, ...liveFrames]) : sampleDisplay;
   const visibleFrames = allDisplayFrames.filter((f) => {
     if (frameFilter === "all") return true;
     if (frameFilter === "errors") return f.error;
@@ -789,7 +826,210 @@ export default function App() {
       ];
   const advisorDone = advisorItems.filter((a) => checked.has(a.id)).length;
   const advisorGain = advisorItems.filter((a) => !checked.has(a.id)).reduce((s, a) => s + a.gain, 0);
-  const completeness = signed ? 100 : 92;
+  const completeness = evidenceInfo?.percent ?? (signed ? 100 : 92);
+
+
+  // ---------- Slice 5: session data / save / autosave / evidence ----------
+  function buildSessionData(): SessionData {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Local timezone";
+    const framesSource = loadedFrames ?? (hasLiveFrames ? [...ipFrames, ...liveFrames] : sampleDisplay);
+    return {
+      meta: {
+        name: sessionName, area, engineer, number: sessionNumber, report_type: reportType,
+        simulator: mode === "simulator", created_utc_ms: sessionCreated.current,
+        updated_utc_ms: Date.now(), timezone: tz,
+        utc_offset_min: -new Date().getTimezoneOffset(), health: displayHealth,
+      },
+      settings: { eth, ser, presets, mode, faults },
+      devices: allDevices.map((d) => {
+        const scan = scanResult?.devices.find((x) => x.ip === d.ip);
+        return {
+          key: d.id, name: d.name.replace(/^[^A-Za-z0-9]+/, ""), ip: d.ip ?? null,
+          mac: scan?.mac ?? null, vendor: scan?.vendor ?? null,
+          protocol: d.protocols.join("/"), zone: d.zone, health: d.health,
+          detail: d.detail, link: d.health < 40 ? "problem" : scan?.link_evidence?.includes("confirmed") ? "confirmed" : "inferred",
+          x: d.x, y: d.y,
+        };
+      }),
+      frames: framesSource.map((f) => ({
+        id: f.id, ts_utc_ms: f.ts_utc_ms, utc_offset_min: f.utc_offset_min, source: f.source,
+        protocol: f.protocol, filter: f.filter, summary: f.summary, error: f.error,
+        group_key: f.group_key, decode: f.decode, hex: f.hex, explain: f.explain,
+        bookmarked: bookmarks.has(f.group_key) || ("bookmarked" in f && !!(f as { bookmarked?: boolean }).bookmarked),
+      })),
+      health: analysis?.health ?? { overall: displayHealth, label: displayHealthLabel, ip_score: displayIpScore, serial_score: serScore, confidence: "sample", deductions: [] },
+      health_snapshots: snapshots,
+      advisor: advisorItems.map((a) => ({ id: a.id, priority: a.priority, title: a.text, gain: a.gain, checks: a.checks, evidence: a.evidence })),
+      advisor_checked: [...checked],
+      notes,
+      timeline: [...timelineLog].reverse(),
+      value_snapshots: valueSnapshots,
+      include,
+      signature: signed
+        ? {
+            signer: engineer, signed_utc_ms: Date.now(), timezone: tz,
+            utc_offset_min: -new Date().getTimezoneOffset(),
+            strokes: sigStrokes, image: sigImage,
+          }
+        : null,
+    };
+  }
+
+  async function refreshLibrary() {
+    try {
+      const [list, trend] = await Promise.all([
+        invoke<SessionSummary[]>("session_list"),
+        invoke<{ number: number; health: number }[]>("session_trend"),
+      ]);
+      setLibrary(list);
+      setTrendLib(trend);
+      return list;
+    } catch {
+      return [];
+    }
+  }
+
+  async function saveSessionNow() {
+    try {
+      const path = await invoke<string>("session_save", { data: buildSessionData() });
+      setSessionLive(true);
+      setAutosaveState(`saved ${clock.time}`);
+      logTimeline([`Session saved: ${path}`]);
+      setNotice(`Session #${sessionNumber} saved to ${path} (.basnet SQLite, WAL).`);
+      refreshLibrary();
+    } catch (err) {
+      setNotice(`Save session needs the Tauri desktop backend: ${String(err)}`);
+    }
+  }
+
+  async function exportEvidence() {
+    try {
+      const now = new Date();
+      const result = await invoke<BundleResult>("evidence_export", {
+        request: {
+          data: buildSessionData(),
+          local_stamp: clock.stamp,
+          local_year: String(now.getFullYear()),
+          local_month: pad(now.getMonth() + 1),
+          local_time_label: `${clock.date} ${clock.time} ${clock.tzLabel}`,
+        },
+      });
+      setBundle(result);
+      logTimeline([`Evidence bundle exported: ${result.zip} · SHA-256 ${result.sha256.slice(0, 16)}…`]);
+      setNotice(
+        `Evidence bundle ${result.completeness}% complete → ${result.directory} (.pdf/.basnet/.pcapng/.csv + zip). SHA-256 ${result.sha256.slice(0, 16)}… ${result.warnings.join(" ")}`,
+      );
+      refreshLibrary();
+    } catch (err) {
+      setNotice(`Evidence export needs the Tauri desktop backend: ${String(err)}`);
+    }
+  }
+
+  async function openSession(path: string) {
+    try {
+      const data = await invoke<SessionData>("session_open", { path });
+      setSessionName(data.meta.name);
+      setArea(data.meta.area);
+      setEngineer(data.meta.engineer);
+      setSessionNumber(data.meta.number);
+      setReportType(data.meta.report_type);
+      setInclude(data.include);
+      setNotes(data.notes);
+      setTimelineLog([...data.timeline].reverse());
+      setValueSnapshots(data.value_snapshots);
+      setChecked(new Set(data.advisor_checked));
+      setBookmarks(new Set(data.frames.filter((f) => f.bookmarked).map((f) => f.group_key)));
+      setLoadedDevices(data.devices);
+      setLoadedFrames(data.frames);
+      setLoadedHealth(data.meta.health);
+      setAnalysis(null);
+      setSessionLive(false);
+      if (data.signature) {
+        setSigned(true);
+        setSigStrokes(data.signature.strokes);
+        setSigImage(data.signature.image);
+      } else {
+        setSigned(false);
+        setSigStrokes([]);
+        setSigImage(null);
+      }
+      setNotice(`OFFLINE session #${data.meta.number} reopened from ${path} — health ${data.meta.health}, ${data.devices.length} devices, ${data.frames.length} frames. Start scan/capture to go LIVE again.`);
+    } catch (err) {
+      setNotice(`Open session: ${String(err)}`);
+    }
+  }
+
+  async function compareLast() {
+    const list = library.length ? library : await refreshLibrary();
+    const prev = list.find((x) => x.number !== sessionNumber) ?? list[0];
+    if (!prev) {
+      setNotice("No saved session to compare yet — Save session first, then compare after the next scan.");
+      return;
+    }
+    try {
+      const result = await invoke<CompareResult>("session_compare", {
+        oldPath: prev.path,
+        current: buildSessionData(),
+      });
+      setCompareResult(result);
+      setNotice(`Compare vs session #${prev.number}: ${result.summary}`);
+    } catch (err) {
+      setNotice(`Compare: ${String(err)}`);
+    }
+  }
+
+  async function addNote(photo?: File) {
+    if (!note.trim() && !photo) {
+      setNotice("Write the note first, or attach a photo.");
+      return;
+    }
+    const rec: NoteRecord = {
+      ts_utc_ms: Date.now(),
+      utc_offset_min: -new Date().getTimezoneOffset(),
+      device: device.name,
+      tag: noteTag,
+      text: note.trim() || "(photo)",
+      photo_name: photo?.name ?? null,
+      photo_b64: photo ? await fileToB64(photo) : null,
+      photo_thumb: photo ? await fileToThumb(photo).catch(() => null) : null,
+    };
+    setNotes([...notes, rec]);
+    logTimeline([`Note [${rec.tag}] ${rec.device}: ${rec.text}${photo ? ` · photo ${photo.name}` : ""}`]);
+    setNote("");
+    setNotice(`Note added to timeline + PDF evidence${photo ? ` with photo ${photo.name} (original stored in .basnet)` : ""}.`);
+  }
+
+  // Autosave (debounced) during scan/capture/watch/notes — WAL store.
+  useEffect(() => {
+    if (!sessionLive) return;
+    if (!scanResult && !serialStats && !watchOn && notes.length === 0) return;
+    const t = setTimeout(() => {
+      invoke<string>("session_autosave", { data: buildSessionData() })
+        .then(() => setAutosaveState(`autosaved ${clock.time}`))
+        .catch(() => setAutosaveState("autosave unavailable (browser preview)"));
+    }, 2000);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanResult, serialStats, liveFrames.length, notes.length, watchOn, checked]);
+
+  // Evidence preview: completeness + filename + hash from backend.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      invoke<Completeness>("evidence_preview", { data: buildSessionData(), localStamp: clock.stamp })
+        .then(setEvidenceInfo)
+        .catch(() => setEvidenceInfo(null));
+    }, 600);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionName, area, engineer, reportType, include, signed, notes.length, bookmarks, analysis, sessionNumber]);
+
+  useEffect(() => {
+    refreshLibrary();
+    invoke<number>("session_next_number")
+      .then((n) => { if (n > 3) setSessionNumber(n); })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const applyTemplate = (name: string) => {
     if (name === "DHCP") setEth((e) => ({ ...e, mode: "DHCP" }));
@@ -836,7 +1076,7 @@ export default function App() {
           <div className="brand">BAS <span>NetMap</span> · Unified</div>
           <div className="small">
             {sessionName} · {area} · Engineer {engineer}<br />
-            Session #003 · <span className="live">● LIVE SESSION</span> · autosaving · <b>{mode === "simulator" ? "SIMULATOR / SAMPLE DATA" : `REAL INTERFACE${selectedIface ? ` · ${selectedIface.name}` : ""}`}</b>
+            Session #{String(sessionNumber).padStart(3, "0")} · <span className="live">{sessionLive ? "● LIVE SESSION" : "○ OFFLINE (reopened)"}</span> · {autosaveState} · <b>{mode === "simulator" ? "SIMULATOR / SAMPLE DATA" : `REAL INTERFACE${selectedIface ? ` · ${selectedIface.name}` : ""}`}</b>
             {appInfo ? <><br />{appInfo}</> : null}
           </div>
         </div>
@@ -849,15 +1089,15 @@ export default function App() {
       </header>
 
       <div className="chips">
-        <button className="btn" onClick={() => setNotice("Simulator: session save arrives with the session store (Slice 5). Autosave state shown only.")}>💾 Save session</button>
+        <button className="btn" onClick={saveSessionNow}>💾 Save session</button>
         <button className="btn primary" disabled={scanning} onClick={startScan}>{scanning ? "⏳ Scanning…" : "▶ Start scan / Rescan"}</button>
         <button className={`btn ${mode === "simulator" ? "on" : ""}`} onClick={() => { setMode("simulator"); setScanResult(null); setNotice("Simulator mode — sample data + loopback virtual devices only."); }}>🧪 Simulator</button>
         <button className={`btn ${mode === "real" ? "on" : ""}`} onClick={() => { setMode("real"); setScanResult(null); setNotice(selectedIface ? `Real interface mode: ${interfaceLabel(selectedIface)}. Start scan probes only the selected interface/range, read-only.` : "Real interface mode — no interface detected yet (desktop app required)."); }}>🌐 Real interface</button>
         <button className={`btn ${captureRunning ? "danger" : ""}`} onClick={toggleCapture}>{captureRunning ? "■ Stop serial capture" : "⏺ Serial capture"}</button>
         <button className={`btn ${watchOn ? "on" : ""}`} onClick={() => { setWatchOn(!watchOn); setNotice(watchOn ? "Watch mode OFF." : `Watch mode ON — rescan every ${watchInterval}s, offline/error-spike alerts + health trend in Section 2.`); }}>👁 Watch mode {watchOn ? "ON" : "OFF"}</button>
-        <button className="btn" onClick={() => { setOpen(4); setNotice("Compare last session: see session library in Section 4 (simulator data)."); }}>⇄ Compare last session</button>
+        <button className="btn" onClick={() => { setOpen(4); compareLast(); }}>⇄ Compare last session</button>
         <button className={`btn ${fieldMode ? "on" : ""}`} onClick={() => setFieldMode(!fieldMode)}>🤚 Field mode {fieldMode ? "ON" : "OFF"}</button>
-        <button className="btn" onClick={() => { setOpen(4); setNotice("PDF evidence export arrives in Slice 5. Preview + filename + signature work now."); }}>📄 Export PDF evidence</button>
+        <button className="btn" onClick={() => { setOpen(4); exportEvidence(); }}>📄 Export PDF evidence</button>
       </div>
       <div className="notice">{notice}{scanning && scanProgress ? ` · ${scanProgress}` : ""}</div>
       <div className="small">Locked rule: click one section to expand it, the others close. Capture, watch mode and autosave keep running. Approved features unchanged.</div>
@@ -881,7 +1121,7 @@ export default function App() {
                 <div className="chips">{["Modbus RTU", "BACnet MS/TP", "Raw Hex/ASCII"].map((t) => <button key={t} className="chipBtn" onClick={() => applyTemplate(t)}>{t}</button>)}</div>
                 <div className="kv"><span>My saved presets</span><b>{presets.length ? presets.join(", ") : "None yet"}</b></div>
                 <label>Preset name<input value={presetName} onChange={(e) => setPresetName(e.target.value)} placeholder="My preset name" /></label>
-                <button className="btn" onClick={() => { if (presetName.trim()) { setPresets([...presets, presetName.trim()]); setPresetName(""); setNotice("Preset saved (simulator session only; persistent presets arrive with session store)."); } }}>＋ Save current as my preset</button>
+                <button className="btn" onClick={() => { if (presetName.trim()) { setPresets([...presets, presetName.trim()]); setPresetName(""); setNotice("Preset saved into session settings (stored in .basnet on save/autosave)."); } }}>＋ Save current as my preset</button>
                 <div className="small">Templates named only by method/protocol. No invented site presets.</div>
               </div>
               <div className="card"><b className="t">Safe Apply + Auto-Restore</b>
@@ -981,7 +1221,7 @@ export default function App() {
               <button className="chipBtn" disabled={scanning} onClick={startScan}>{scanning ? "⏳ Scanning…" : mode === "simulator" ? "▶ Start simulator scan" : "▶ Start scan"}</button>
               <button className={`chipBtn ${watchOn ? "on" : ""}`} onClick={() => setWatchOn(!watchOn)}>👁 Watch {watchOn ? "ON" : "OFF"}</button>
               <label className="small">every <select value={watchInterval} onChange={(e) => setWatchInterval(Number(e.target.value))}><option value={15}>15s</option><option value={30}>30s</option><option value={60}>60s</option><option value={300}>5m</option></select></label>
-              <button className="chipBtn" onClick={() => setOpen(4)}>⇄ Compare last session</button>
+              <button className="chipBtn" onClick={() => { setOpen(4); compareLast(); }}>⇄ Compare last session</button>
               <span className="small">{scanResult
                 ? `Last scan ${clock.time} · ${scanResult.devices.length} devices · ${scanResult.alive_hosts}/${scanResult.scanned_hosts} alive · ${(scanResult.duration_ms / 1000).toFixed(1)}s · ${scanResult.simulator ? "SIMULATOR loopback" : scanResult.interface_name} · range ${scanResult.scan_range}`
                 : `Sample topology · 13 devices · 1,284 frames · simulator (Start scan for ${mode === "simulator" ? "loopback simulator discovery" : "real discovery"})`}</span>
@@ -1166,11 +1406,17 @@ export default function App() {
                   </div>
                 )}
                 {valueSnapshots.map((v, i) => <div className="small" key={i}>📌 {v}</div>)}
-                <label>📝 Add note/photo — tagged note (Observation / Fault found / Fixed / Follow-up)
-                  <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note for this device…" />
+                <label>📝 Add note/photo — tag
+                  <select value={noteTag} onChange={(e) => setNoteTag(e.target.value)}>
+                    <option>Observation</option><option>Fault found</option><option>Fixed</option><option>Follow-up</option>
+                  </select>
                 </label>
-                <button className="chipBtn" onClick={() => { if (note.trim()) { setNotes([...notes, `${clock.time} · ${device.name} · ${note.trim()}`]); setNote(""); } }}>Add note to timeline</button>
-                {notes.map((n, i) => <div className="small" key={i}>{n}</div>)}
+                <label>Note<input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Note for this device…" /></label>
+                <div className="chips">
+                  <button className="chipBtn" onClick={() => addNote()}>Add note to timeline</button>
+                  <label className="chipBtn fileBtn">📷 Attach before/after photo<input type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) addNote(f); }} /></label>
+                </div>
+                {notes.map((n, i) => <div className="small" key={i}>{new Date(n.ts_utc_ms).toLocaleTimeString(undefined, { hour12: false })} · [{n.tag}] {n.device} · {n.text}{n.photo_name ? ` · 📷 ${n.photo_name}` : ""}</div>)}
               </div>
               <div className="card"><b className="t">Device actions</b>
                 <b>Ping:</b> continuous latency/loss/jitter/min-avg-max; feeds health + timeline.<br />
@@ -1240,7 +1486,7 @@ export default function App() {
                   ? (() => {
                       const idx = Math.min(snapshots.length - 1, Math.floor((replay / 100) * snapshots.length));
                       const snap = snapshots[idx];
-                      return `Replay ${snap.time} — health ♥${snap.health} · IP ${snap.ip ?? "—"} · Serial ${snap.serial ?? "—"} · ${snap.devices} devices · ${snap.errors} errors (${idx + 1}/${snapshots.length} snapshots this session; persisted replay with session store, Slice 5)`;
+                      return `Replay ${snap.time} — health ♥${snap.health} · IP ${snap.ip ?? "—"} · Serial ${snap.serial ?? "—"} · ${snap.devices} devices · ${snap.errors} errors (${idx + 1}/${snapshots.length} snapshots this session; snapshots persisted in .basnet session)`;
                     })()
                   : `Replay at ${replay}% — snapshots record on each scan/capture/watch cycle this session.`}
               </div>
@@ -1330,7 +1576,7 @@ export default function App() {
             <div className="pages">
               <div className="page"><b>1 · Cover</b>Health {displayHealth} {displayHealthLabel}<br />Executive summary<br />{clock.tzLabel}<br />QR hash verify</div>
               <div className="page"><b>2 · Health</b>Deduction waterfall<br />Topology diagram<br />IP Network + RS-485</div>
-              <div className="page"><b>3 · Inventory</b>13 devices<br />IP/MAC/vendor<br />Protocol/model</div>
+              <div className="page"><b>3 · Inventory</b>{allDevices.length} devices<br />IP/MAC/vendor<br />Protocol/model</div>
               <div className="page"><b>4 · Evidence</b>Bookmarked frames ★{bookmarks.size}<br />Advisor checklist<br />{advisorDone}/{advisorItems.length} completed</div>
               <div className="page"><b>5 · Sign-off</b>Auto timeline<br />Engineer signature {signed ? "✓" : "(missing)"}<br />SHA-256 footer</div>
             </div>
@@ -1342,7 +1588,7 @@ export default function App() {
                   ))}
                 </div>
                 <div className="mono">{baseName}.pdf / .basnet / .pcapng / .csv</div>
-                <div className="small">Same base name bundle · filed Evidence/YYYY/MM/Site/ · export one zip<br />SHA-256 in every PDF footer · QR verifies offline · real export Slice 5</div>
+                <div className="small">Same base name bundle · filed Evidence/YYYY/MM/Site/ · export one zip<br />SHA-256 in every PDF footer · QR verifies offline{evidenceInfo ? <><br />SHA-256 {evidenceInfo.sha256.slice(0, 24)}…</> : null}</div>
                 <b className="t">Include in PDF</b>
                 <div className="chips">
                   {Object.keys(include).map((k) => (
@@ -1351,18 +1597,22 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-                <div className="kv"><span>Evidence completeness</span><b>{completeness}%{signed ? " — ready" : " — signature missing"}</b></div>
-                <div className="bar"><i className={signed ? "greenBar" : "amber"} style={{ width: `${completeness}%` }} /></div>
-                <button className="btn primary" onClick={() => setNotice("PDF/bundle export arrives in Slice 5. Filename, preview, toggles and signature are working shell behaviour.")}>Export evidence bundle</button>
+                <div className="kv"><span>Evidence completeness</span><b>{completeness}%{evidenceInfo && evidenceInfo.missing.length ? ` — missing: ${evidenceInfo.missing.join(", ")}` : " — ready"}</b></div>
+                <div className="bar"><i className={completeness >= 100 ? "greenBar" : "amber"} style={{ width: `${completeness}%` }} /></div>
+                <div className="chips">
+                  <button className="btn primary" onClick={exportEvidence}>Export evidence bundle</button>
+                  <button className="btn" onClick={saveSessionNow}>💾 Save session</button>
+                </div>
+                {bundle && <div className="small">Bundle → {bundle.directory}<br />{bundle.base_name}.pdf/.basnet/.pcapng/.csv + .zip<br />SHA-256 {bundle.sha256.slice(0, 24)}… {bundle.warnings.join(" ")}</div>}
               </div>
               <div className="card"><b className="t">Engineer sign-off — signature only</b>
                 <canvas ref={sigRef} className="sig" width={640} height={220}
-                  onPointerDown={(e) => { drawing.current = true; const c = sigRef.current!; const ctx = c.getContext("2d")!; ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.strokeStyle = "#0f172a"; const p = sigPos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); c.setPointerCapture(e.pointerId); }}
-                  onPointerMove={(e) => { if (!drawing.current) return; const ctx = sigRef.current!.getContext("2d")!; const p = sigPos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); setSigned(true); }}
+                  onPointerDown={(e) => { drawing.current = true; const c = sigRef.current!; const ctx = c.getContext("2d")!; ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.strokeStyle = "#0f172a"; const p = sigPos(e); ctx.beginPath(); ctx.moveTo(p.x, p.y); c.setPointerCapture(e.pointerId); setSigStrokes((st) => [...st, [[p.x / c.width, p.y / c.height]]]); }}
+                  onPointerMove={(e) => { if (!drawing.current) return; const c = sigRef.current!; const ctx = c.getContext("2d")!; const p = sigPos(e); ctx.lineTo(p.x, p.y); ctx.stroke(); setSigned(true); setSigStrokes((st) => { const copy = st.map((x) => [...x]); if (copy.length) copy[copy.length - 1].push([p.x / c.width, p.y / c.height]); return copy; }); }}
                   onPointerUp={() => { drawing.current = false; }} />
                 <div className="chips">
-                  <button className="chipBtn" onClick={() => { const c = sigRef.current!; c.getContext("2d")!.clearRect(0, 0, c.width, c.height); setSigned(false); }}>Clear / redo</button>
-                  <label className="chipBtn fileBtn">Upload signature image<input type="file" accept="image/*" hidden onChange={(e) => { if (e.target.files?.length) setSigned(true); }} /></label>
+                  <button className="chipBtn" onClick={() => { const c = sigRef.current!; c.getContext("2d")!.clearRect(0, 0, c.width, c.height); setSigned(false); setSigStrokes([]); setSigImage(null); }}>Clear / redo</button>
+                  <label className="chipBtn fileBtn">Upload signature image<input type="file" accept="image/*" hidden onChange={(e) => { const f = e.target.files?.[0]; if (!f) return; const img = new Image(); img.onload = () => { const c = sigRef.current!; const ctx = c.getContext("2d")!; ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, c.width, c.height); ctx.drawImage(img, 0, 0, c.width, c.height); setSigImage(canvasToRaw(c)); setSigStrokes([]); setSigned(true); URL.revokeObjectURL(img.src); }; img.src = URL.createObjectURL(f); }} /></label>
                 </div>
                 <div className="small">Draw with mouse, touch, or stylus. No camera-photo sign-off — desktop application.<br />
                   Signer: {engineer} · {clock.date} {clock.time} {clock.tzLabel}.<br />
@@ -1370,10 +1620,35 @@ export default function App() {
               </div>
             </div>
             <div className="card"><b className="t">Session library</b>
-              <div className="kv"><span>Session #003 · {sessionName} · LIVE</span><b>♥{displayHealth} · autosaving</b></div>
-              <div className="kv"><span>Session #002 · Tower A · OFFLINE</span><b>♥58 · reopen</b></div>
-              <div className="kv"><span>Session #001 · Handover baseline · OFFLINE</span><b>♥89 · reopen</b></div>
-              <div className="small">Health trend 89 → 58 → {displayHealth} · Compare: new / disappeared / changed / IP-changed · every scan saved, reopen offline, LIVE vs OFFLINE clear. Real session store: Slice 5.</div>
+              <div className="kv"><span>Session #{String(sessionNumber).padStart(3, "0")} · {sessionName} · {sessionLive ? "LIVE" : "OFFLINE"}</span><b>♥{displayHealth} · {autosaveState}</b></div>
+              {library.length === 0 && <div className="small">No saved sessions yet — Save session or start scan/capture (autosave) to create the library in Documents/BAS NetMap/Sessions.</div>}
+              {library.map((x) => (
+                <div className="kv" key={x.path}>
+                  <span>Session #{String(x.number).padStart(3, "0")} · {x.name} · {x.simulator ? "SIMULATOR" : "REAL"} · OFFLINE · {new Date(x.updated_utc_ms).toLocaleString()}</span>
+                  <b>♥{x.health} · {x.devices} dev · {x.frames} frames{" "}
+                    <button className="chipBtn" onClick={() => openSession(x.path)}>Reopen offline</button>{" "}
+                    <button className="chipBtn" onClick={async () => { try { const r = await invoke<CompareResult>("session_compare", { oldPath: x.path, current: buildSessionData() }); setCompareResult(r); setNotice(`Compare vs #${x.number}: ${r.summary}`); } catch (err) { setNotice(`Compare: ${String(err)}`); } }}>Compare</button>
+                  </b>
+                </div>
+              ))}
+              <div className="chips">
+                <button className="chipBtn" onClick={refreshLibrary}>↻ Refresh library</button>
+                <button className="chipBtn" onClick={compareLast}>⇄ Compare last session</button>
+                <button className="chipBtn" onClick={() => { setSessionLive(true); setLoadedDevices(null); setLoadedFrames(null); setLoadedHealth(null); setNotice("LIVE session — start scan/capture; autosave resumes."); }}>● Back to LIVE</button>
+              </div>
+              <div className="small">
+                Health trend {trendLib.length ? trendLib.map((t) => `#${t.number}:${t.health}`).join(" → ") : "(save sessions to build trend)"} ·
+                Compare: new / disappeared / changed / IP-changed · every scan/capture autosaved (SQLite WAL), reopen offline, LIVE vs OFFLINE clear.
+              </div>
+              {compareResult && (
+                <div className="small">
+                  <b>Compare:</b> {compareResult.summary}<br />
+                  {compareResult.new_devices.length > 0 && <>New: {compareResult.new_devices.join(", ")}<br /></>}
+                  {compareResult.disappeared.length > 0 && <>Disappeared: {compareResult.disappeared.join(", ")}<br /></>}
+                  {compareResult.changed.length > 0 && <>Changed: {compareResult.changed.join(", ")}<br /></>}
+                  {compareResult.ip_changed.length > 0 && <>IP-changed: {compareResult.ip_changed.join(", ")}</>}
+                </div>
+              )}
             </div>
           </div>
         )}
