@@ -315,7 +315,7 @@ pub fn completeness(data: &SessionData, local_stamp: &str) -> Completeness {
     item(inc("checklist"), 10, !data.advisor.is_empty(), "advisor checklist");
     item(inc("notes"), 10, !data.notes.is_empty(), "notes/photos");
     item(inc("timeline"), 10, !data.timeline.is_empty(), "auto timeline");
-    item(inc("signoff"), 5, data.signature.is_some(), "engineer signature");
+    item(inc("signoff"), 5, data.signature.as_ref().is_some_and(|sig| sig.strokes.iter().any(|st| st.len() > 1) || sig.image.as_ref().is_some_and(|i| i.width > 0 && i.height > 0)), "engineer signature");
     if data.meta.name.trim().is_empty() { missing.push("session name".into()); }
     if data.meta.area.trim().is_empty() { missing.push("area/location".into()); }
     if data.meta.engineer.trim().is_empty() { missing.push("engineer name".into()); }
@@ -1432,6 +1432,10 @@ mod tests {
         let unsigned = completeness(&d, "20261225_0538");
         assert_eq!(unsigned.percent, 95);
         assert_eq!(unsigned.missing, vec!["engineer signature".to_string()]);
+        // Signature record with no marks (the v0.2.0 blank-box bug)
+        // must count as unsigned, never as signed.
+        d.signature = Some(Signature { signer: "Gutus".into(), strokes: vec![vec![]], ..Default::default() });
+        assert_eq!(completeness(&d, "20261225_0538").missing, vec!["engineer signature".to_string()]);
         d.include.insert("signoff".into(), false);
         assert_eq!(completeness(&d, "20261225_0538").percent, 100);
     }
@@ -1510,6 +1514,10 @@ mod tests {
         assert!(text.contains("SIMULATOR"));
         assert!(text.contains("Slave 9"));
         assert!(text.contains("Signed: Gutus"));
+        // Signature stroke actually rendered: dark stroke ops with
+        // move/line inside sign-off box (sample stroke starts 0.1,0.7).
+        assert!(text.contains("0.05 0.09 0.16 RG 2.2 w"), "signature stroke ops missing");
+        assert!(text.contains("83.0"), "signature start x missing");
         assert!(text.contains("Asia/Jakarta"));
     }
 
