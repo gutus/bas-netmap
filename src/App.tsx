@@ -557,7 +557,7 @@ export default function App() {
       advisor: (analysis?.advisor ?? []).map((a) => ({ ...a, dismissed_reason: dismissed[a.id] ?? null })),
       advisor_checked: [...checked],
       notes, timeline: [...timelineLog].reverse(), value_snapshots: valueSnapshots, include,
-      signature: signed ? {
+      signature: signed && (sigStrokes.some((st) => st.length > 1) || sigImage) ? {
         signer: engineer, signed_utc_ms: Date.now(), timezone: tz,
         utc_offset_min: -new Date().getTimezoneOffset(), strokes: sigStrokes, image: sigImage,
       } : null,
@@ -1266,11 +1266,14 @@ export default function App() {
                   onPointerUp={() => {
                     if (!drawing.current) return;
                     drawing.current = false;
-                    if (currentStroke.current.length > 1) {
-                      setSigStrokes((s) => [...s, currentStroke.current]);
+                    // Snapshot before clearing: React may run the updater
+                    // after this handler, so it must not read the ref.
+                    const stroke = currentStroke.current;
+                    currentStroke.current = [];
+                    if (stroke.length > 1) {
+                      setSigStrokes((s) => [...s, stroke]);
                       setSigned(true);
                     }
-                    currentStroke.current = [];
                   }}
                   onPointerCancel={() => { drawing.current = false; currentStroke.current = []; }}
                 />

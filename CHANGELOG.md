@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.2.1 — 2026-12-26 (signature fix)
+
+- Fixed drawn signature missing from PDF sign-off page: stroke was
+  cleared before React state updater ran, saving an empty stroke
+  while still marking signed. Stroke is now snapshotted on
+  pointer-up; a signature record with no marks counts as unsigned
+  in completeness. Drag-only signing unchanged.
+
 ## v0.2.0 — 2026-12-25 (Mac-trial evaluations)
 
 - Removed simulator function, sample data and development jargon from
