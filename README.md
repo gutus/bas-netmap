@@ -1,50 +1,203 @@
+<div align="center">
+
 # BAS NetMap
 
-A desktop troubleshooting app for Building Automation System (BAS) engineers:
-scan the connected IP network (any laptop interface) + serial network, visualize the topology, score
-communication health, follow a troubleshooter advisor checklist, and export
-PDF evidence with an auto timeline-based filename.
+### See the network. Find the fault. Prove the fix.
 
-**Status: v0.2.0 — professional troubleshooter.** Blank initial state:
-no simulator, sample data or development jargon in the shipped app
-(test responders compile only under `cfg(test)`). Auto-detected
-Star/Ring/Bus/Tree topology with draggable balloons, producer from MAC
-via the bundled offline IEEE MA-L OUI database (40,787 prefixes,
-retrieved 2026-12-25; see `scripts/generate-oui.py`), contextual
-device actions, troubleshooter tools (duplicate IP, rogue DHCP, free-IP
-finder, BACnet discovery, Modbus unit scan, gateway/DNS, SNMP/LLDP),
-expected-protocol advisor, concise capture (observations vs errors),
-notes/photos above the sign pad, drag-only signature capture.
+A desktop troubleshooter for Building Automation System (BAS) engineers.
+Scan the connected IP and serial networks, visualize the topology, score
+communication health, follow an advisor checklist, and export signed PDF
+evidence. Read-only by design. No account, no telemetry.
 
-## Approved design (locked)
+[![CI](https://github.com/gutus/bas-netmap/actions/workflows/ci.yml/badge.svg)](https://github.com/gutus/bas-netmap/actions/workflows/ci.yml)
+![Version](https://img.shields.io/badge/version-v0.2.1-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)
+![Built with](https://img.shields.io/badge/built%20with-Rust%20%2B%20Tauri-orange)
 
-One approved design, tidied only into a 4-section accordion
-(one section open at a time), persistent header with device-local clock fixed
-top-right:
+**[Download](#download)** · **[Features](#features)** · **[Install](#install)** ·
+**[Protocols](#protocols)** · **[Known issues](#known-issues)** ·
+**[Build from source](#build-from-source)** · **[Changelog](CHANGELOG.md)** ·
+**[Hardware test](docs/HARDWARE-TEST.md)**
 
-1. **Session + Connection Setup** — identity, technical templates
-   (IP network: DHCP / Static IP / BACnet/IP / Modbus TCP; Serial: Modbus RTU /
-   BACnet MS/TP / Raw Hex/ASCII), saved presets, IP network + serial setup,
-   Safe Apply + Auto-Restore.
-2. **Health Index + Topology** — health score/waterfall/parameters, real
-   visual IP NETWORK + RS-485 topology map, device detail with
-   Ping / Open web UI / Read live values / Add note-photo, replay timeline.
-3. **Capture Frames + Troubleshooter Advisor** — unified frame timeline,
-   grouped errors, decode/explain/bookmark, prioritized checklist + retest.
-4. **PDF Evidence + Sessions** — 5-page PDF preview, auto filename/bundle,
-   signature-only sign-off (no camera photo — desktop app), session library.
+</div>
 
-Never change or simplify an approved feature without explicit approval.
+> [!NOTE]
+> Read [Known issues](#known-issues) before you install. Builds are
+> currently unsigned, so your OS will warn on first open — the steps are
+> under [First open](#first-open-unsigned-builds).
 
-## Stack
+![BAS NetMap Health Index and Topology — sample session "Tony Stark Labs"](docs/screenshots/health-topology.png)
 
-- Rust + Tauri 2.13 (desktop shell, Windows + macOS + Linux)
-- React 19 + TypeScript + Vite (UI)
+*Health Index + Topology, sample session “Tony Stark Labs · Control Room”.
+The shipped app starts blank — no sample data, no simulator.*
 
-## Develop
+## Why BAS NetMap
 
-Prerequisites: Node 20+, Rust stable (rustup). Linux also needs Tauri system
-libraries, e.g. on Debian/Ubuntu:
+- **Blank and honest.** No simulator, sample devices, dummy values or
+  development jargon in the shipped app. Health shows “—” until real
+  evidence exists.
+- **Evidence, not guesses.** Topology detection shows its confidence and
+  why; physical cabling is never claimed without proof. A device's
+  producer is read from its MAC address; its model is never guessed.
+- **Read-only and safe.** Serial listen-only by default and never
+  transmits in that mode. Live values are read, never written. There are
+  no write or command tools.
+- **Proof for handover.** One evidence bundle: signed PDF report,
+  `.basnet` session, `.pcapng` capture and CSV device list, with a
+  SHA-256 hash in every PDF footer.
+- **Everything stays on your laptop.** No account, no server, no
+  analytics, no telemetry.
+
+## Features
+
+One window, four sections in an accordion (one open at a time), with a
+persistent header showing the session and your device-local clock:
+
+1. **Session + Connection Setup** — session/area/engineer identity,
+   consistent technical templates (IP network: DHCP / Static IP /
+   BACnet/IP / Modbus TCP; serial: Modbus RTU / BACnet MS/TP /
+   Raw Hex/ASCII), your own saved presets, expected-protocol selection,
+   and Safe Apply + Auto-Restore for laptop network settings.
+2. **Health Index + Topology** — a 0–100 communication health score with
+   IP Network and Serial RS-485 subscores, a deduction waterfall that
+   explains every lost point, and a real visual topology map.
+   - Discovery on **any laptop interface**: Ethernet, Wi-Fi, USB
+     tethering, VPN and virtual interfaces — not Ethernet only.
+   - **Auto-detected topology**: Star / Ring / Bus / Tree shown as a
+     possibility with confidence and rationale; unsupported types stay
+     inactive. Balloons drag freely to match the site layout and their
+     positions are saved.
+   - **Producer from MAC** on every balloon, from a bundled offline
+     IEEE MA-L OUI database (40,787 prefixes, no internet needed).
+     Randomized MACs are stated plainly as untraceable.
+   - Contextual device actions only: Ping, Open web UI, Read live
+     values (read-only), Add note/photo. Controls for actions you did
+     not choose stay hidden; there are no dummy initial values.
+   - **Troubleshooter tools**: duplicate IP, rogue DHCP, free-IP finder
+     (subnet calculator inside), BACnet discovery, Modbus unit scan,
+     gateway/DNS test, and switch SNMP/LLDP. Every result feeds the
+     advisor, health score and PDF.
+3. **Capture Frames + Troubleshooter Advisor** — one unified IP + serial
+   frame timeline. A device answering ARP is an observation, not an
+   error. Filters appear only for protocols actually present; repeated
+   errors are grouped; click a frame for decode, raw hex and a
+   plain-language explanation. The advisor is rich but
+   expectation-based: no BACnet or Modbus advice unless you marked the
+   protocol expected or evidence exists. Each item carries severity,
+   evidence, ranked causes, exact checks and a retest.
+4. **PDF Evidence + Sessions** — a concise 5-page PDF (cover and health,
+   deduction waterfall and topology, device inventory, bookmarked frames
+   and checklist, timeline and sign-off), notes and photo evidence above
+   a drag-only signature pad (hover draws nothing), an auto
+   timeline-based filename, and a session library with offline reopen,
+   compare and health trend.
+
+| Capture Frames + Troubleshooter Advisor | PDF Evidence + Sessions |
+| --- | --- |
+| ![Capture Frames and Troubleshooter Advisor — sample session "Tony Stark Labs"](docs/screenshots/capture-advisor.png) | ![PDF Evidence and Sessions — sample session "Tony Stark Labs"](docs/screenshots/pdf-evidence.png) |
+
+*Sample session “Tony Stark Labs · Control Room” shown above. The
+shipped app starts blank — no sample data, no simulator.*
+
+## Download
+
+Installers are built by the release workflow for **v0.2.1** and attached
+to the GitHub release (currently a draft, visible to the repository
+owner):
+
+| System | Package | Use it for |
+| --- | --- | --- |
+| Windows | NSIS `.exe` / MSI | Site laptop; NSIS installs per-user, no admin |
+| macOS | Universal `.dmg` | Intel **and** Apple Silicon, one file |
+| Linux | AppImage / `.deb` | Ubuntu/Debian and similar |
+
+**Requirements** — Windows 10/11 with WebView2 (preinstalled on
+Windows 11), macOS 11 or later, or Linux with WebKitGTK 4.1. A USB-RS485
+adapter for serial work. No internet connection is needed to use the
+app; the OUI database and everything else work offline.
+
+### First open (unsigned builds)
+
+Builds are currently **unsigned / not notarized**, so the OS warns on
+first open. That is expected until signing certificates are added; it
+does not mean the build is broken.
+
+- **macOS Gatekeeper**: double-clicking shows *“BAS NetMap.app” cannot be
+  opened because it is from an unidentified developer*. Click **OK**,
+  then in Applications **right-click BAS NetMap.app → Open → Open**.
+  Needed once per new version. If that option does not appear:
+  **System Settings → Privacy & Security → Open Anyway**. Permanent fix:
+  Apple Developer ID signing + notarization.
+- **Windows SmartScreen**: choose **More info → Run anyway** on first
+  run, for the same reason (no code-signing certificate yet).
+
+## Install
+
+- **Windows**: run the NSIS `.exe` (current-user install) or the MSI.
+- **macOS**: open the `.dmg`, drag **BAS NetMap.app** to Applications,
+  then follow the first-open steps above.
+- **Linux**: run the AppImage, or install the `.deb`. Serial ports are
+  `/dev/ttyUSB*`; your user may need the `dialout` group.
+- **Your data**: sessions live in `Documents/BAS NetMap/Sessions/`
+  (`.basnet` files) and evidence bundles under
+  `Documents/BAS NetMap/Evidence/YYYY/MM/Site/`. Nothing leaves the
+  machine.
+- **Uninstall**: remove the app as usual for your OS. Your sessions and
+  evidence in Documents are kept unless you delete them.
+
+## Protocols
+
+| Protocol | What BAS NetMap does | Good to know |
+| --- | --- | --- |
+| BACnet/IP | Who-Is discovery, device identity, read-only present-value reads | Broadcast may not cross a Wi-Fi AP or VPN; the app warns you |
+| BACnet MS/TP | Listen-only capture, token/Poll/Who-Is/I-Am decode, CRC checks | Active-read sends Who-Is only, after confirmation |
+| Modbus TCP | Unit scan, read-only register reads (FC03/FC04) | Write function codes are rejected |
+| Modbus RTU | Listen-only capture, exception/CRC/framing decode, read-only polls in active-read | Listen-only is the default and never transmits |
+| Raw Hex/ASCII | Capture and inspect unknown serial traffic | For undocumented devices on the bus |
+| SNMP / LLDP | Read-only switch probe; confirms real switch ports | Only with a device selected and a community you enter |
+| `.pcap` / `.pcapng` | Import Wireshark/tcpdump/SPAN captures into the timeline | Live passive capture is not compiled in; see below |
+
+Honest limits: on an unmanaged switch, topology is inferred from
+evidence, not proven cabling — true switch-port mapping needs a managed
+switch with SNMP/LLDP. The health score is a weighted comparison index
+for before/after and visit-to-visit use, not an absolute standard.
+Wi-Fi client isolation can hide devices from discovery; the advisor
+says so instead of inventing faults.
+
+### Capture driver
+
+Passive IP capture is optional; active probes and serial capture work
+without a driver. BAS NetMap detects Npcap (Windows) / libpcap
+(macOS/Linux) and guides installation from the official site when
+missing. Free Npcap is **never bundled** (redistribution needs an OEM
+license). Live passive capture is not compiled in; instead,
+**Section 3 → Import .pcap/.pcapng** decodes existing captures
+(≤ 64 MB, first 5,000 frames) into the unified timeline.
+
+## Known issues
+
+- Builds are **unsigned / not notarized**; Gatekeeper and SmartScreen
+  warn on first open (steps above).
+- **Real-hardware bench testing is still pending** — USB-RS485 adapters,
+  BACnet/Modbus controllers and managed switches. Follow
+  [docs/HARDWARE-TEST.md](docs/HARDWARE-TEST.md). Until that passes,
+  protocol support is verified by automated tests and a real Mac IP
+  scan, not claimed hardware-tested.
+- Live passive packet capture is not compiled in; use pcap import.
+- Changing laptop IP / network profile may need administrator
+  permission once per session.
+
+## Privacy
+
+Everything stays on your device. BAS NetMap has no account, no server of
+its own, no analytics and no telemetry. It talks only to the network and
+serial bus you select, within the scan range you confirm. Controller web
+UI logins stay in your browser; BAS NetMap never saves credentials.
+
+## Build from source
+
+Prerequisites: **Node 24** (latest LTS), Rust stable via rustup. Linux
+also needs the Tauri system libraries, e.g. on Debian/Ubuntu:
 
 ```bash
 sudo apt install libwebkit2gtk-4.1-dev build-essential curl wget file \
@@ -59,170 +212,19 @@ npm run build         # generate icons + typecheck + frontend build
 npm run tauri build   # installers for the current OS
 ```
 
-App icons are generated, not committed as binaries:
-`scripts/generate-icons.mjs` (dependency-free) writes the PNG/ICO/ICNS
-placeholder icons into `src-tauri/icons/`; `npm run build` and CI run it
-automatically. Run `npm run icons` to regenerate manually.
+Stack: Rust + Tauri 2.13 desktop shell, React 19 + TypeScript + Vite UI.
+App icons are generated by `scripts/generate-icons.mjs`, not committed
+as binaries. Per OS: Windows needs WebView2 and MSVC build tools; macOS
+needs Xcode Command Line Tools.
 
-Per OS notes:
+## Responsible use
 
-- **Windows**: WebView2 runtime (preinstalled on Windows 11), MSVC build tools.
-  Changing laptop IP / Public-Private profile needs admin once per session.
-- **macOS**: Xcode Command Line Tools. Signing/notarization is a later slice.
-- **Linux**: WebKitGTK 4.1 as above; serial ports are `/dev/ttyUSB*`
-  (user may need `dialout` group).
+Scan and capture only networks and buses you are authorized to test.
+Probes are read-only and bounded to the interface and range you select;
+serial listen-only is the passive default. BAS NetMap is a
+troubleshooting aid — verify findings before changing a live building
+system.
 
-## Slice roadmap
+## License
 
-1. **Shell/UI + simulator mode + repo/CI** (merged, PR #1)
-2. **IP network discovery/topology, Ping/Open web UI real, Safe Apply platform layer** (merged, PR #2)
-3. **Serial capture (listen-only default), Modbus RTU / BACnet MS/TP / raw decode, pcapng** (merged, PR #3)
-4. **Health engine + advisor rules + retest + watch + live values + IP tools/SNMP** (merged, PR #4)
-5. **PDF evidence + signature + bundle + session store/compare/trend** (merged, PR #5)
-6. **Packaging + capture-driver detect/guide + pcap import + hardware-test readiness** ← this slice
-   (signing certificates and bench/site hardware verification remain open gates)
-
-## Testing approach
-
-Simulators first (no test hardware yet): virtual BACnet/IP and Modbus
-TCP/RTU devices, virtual serial bus, fault injection (timeout, CRC,
-exception, silent slave, unknown/IP-conflict), recorded frame fixtures.
-Bench and site hardware verification are later gates; protocol support is
-only claimed as verified after real-device testing.
-
-## Capture driver
-
-Passive IP network capture is optional. Active probes and serial capture work
-without a driver. NetMap detects Npcap (Windows, install paths + registry) /
-libpcap (macOS/Linux library paths) in Section 1 and guides install from the
-official site when missing. Free Npcap is **never bundled** (redistribution
-needs an OEM license). Live passive capture is not compiled into v0.1.0
-(a `pcap` dependency would break CI without libpcap dev libraries); instead
-**Section 3 → Import .pcap/.pcapng** decodes Wireshark/tcpdump/SPAN captures
-(ARP, BACnet/IP Who-Is/I-Am, Modbus TCP incl. exceptions, ICMP, other
-UDP/TCP, and BAS NetMap LINKTYPE_USER0 serial exports) into the unified
-timeline — import needs no driver. Mirror/SPAN port + admin/CAP_NET_RAW/
-access_bpf permission notes are shown in-app.
-
-## Slice 2 usage
-
-- **Simulator mode** (default): Start scan starts loopback virtual
-  BACnet/IP + Modbus TCP responders and discovers them — labelled
-  SIMULATOR, never a real site. Sample topology/fault injection remain.
-- **Real interface mode**: pick the laptop interface in Section 1
-  (Ethernet/Wi-Fi/tether/VPN/virtual), confirm the scan range, Start scan.
-  Probes are active and read-only, bounded (max /22 range, bounded
-  concurrency/timeouts), and only touch the selected interface/range.
-  Wi-Fi client isolation and VPN routing limits are warned in-app.
-- **Safe Apply**: Test connection builds a dry-run plan with IP-conflict
-  guard and exact OS commands; Apply asks for confirmation and may need
-  admin/root; Restore returns the snapshot. Auto-restore on session close
-  uses the same restore path.
-
-## Slice 3 usage
-
-- **Simulator mode**: Start serial capture runs the virtual RS-485 bus
-  (or MS/TP trunk when that protocol is selected) with fault injection —
-  labelled SIMULATOR. Frames, grouping, decode/explain, topology,
-  serial health and advisor all react live.
-- **Real interface mode**: pick the detected serial port in Section 1,
-  set protocol/baud/format/range, Start capture. **Listen-only** (default)
-  is passive and never transmits — safest on a live bus. **Active-read**
-  asks for confirmation, then sends only read-only Modbus FC3 polls or
-  BACnet MS/TP Who-Is; timeouts are flagged per slave.
-- **Export .pcapng** writes captured serial frames to Downloads
-  (LINKTYPE_USER0 with per-packet protocol/summary comments) for
-  Wireshark. The full evidence bundle is Slice 5 (below).
-- Linux: user may need `dialout` group for /dev/ttyUSB* access.
-
-## Slice 4 usage
-
-- Health/advisor update automatically from scan + capture evidence (or
-  simulator faults when no real evidence). Tick fixed advisor items, then
-  **Retest after fixes** re-polls only those items; serial items on real
-  hardware need a fresh listen-only capture or confirmed active-read —
-  health is never faked.
-- **Watch mode** (header/Section 2): choose interval; rescans run in the
-  background, offline/error-spike/health-drop alerts land in Section 2 +
-  timeline, trend sparkline builds per cycle.
-- **Read live values**: select a device, set BACnet object or Modbus
-  unit/address/scaling, read or auto-refresh, snapshot values for evidence.
-- **IP tools + SNMP** card (Section 2): subnet calculator, duplicate/free-IP
-  from current scan, rogue-DHCP check, switch SNMP/LLDP probe (simulator
-  mode probes the virtual switch). Free-IP and DHCP results carry their
-  limits in the UI — verify before acting on a live network.
-
-## Safety rules
-
-- Serial listen-only is the passive default and must not transmit.
-- Live-value reading is strictly read-only.
-- No write/command tools in V1.
-- Sample/simulator data is illustrative only, never a real site.
-- Scanning only the user-selected interface/range; read-only probes;
-  no credential handling (web UI login stays in the browser).
-- Unmanaged-switch topology is inferred; SNMP/LLDP confirms switch ports.
-- Health score is a comparison index, not an absolute standard.
-
-## Slice 5 usage
-
-- **Sessions**: Save/autosave writes `.basnet` (SQLite, WAL, schema v1) to
-  `Documents/BAS NetMap/Sessions/sessionNNN.basnet` — meta/settings/devices/
-  frames/health snapshots/advisor+tick state/notes+photo originals/timeline/
-  signature. Autosave is debounced during scan/capture/watch. Session
-  library (Section 4) reopens offline (LIVE vs OFFLINE labelled), compares
-  new/disappeared/changed/IP-changed + health delta, and shows health trend.
-- **PDF evidence**: 5 pages — cover/health/executive summary + QR, deduction
-  waterfall + vector topology, inventory, bookmarked frames + checklist +
-  notes/photos, auto timeline + signature-only sign-off (draw or upload
-  image; **no camera-photo sign-off**). SHA-256 footer on every page; hash =
-  canonical JSON evidence payload (photo hashes included, image bytes
-  excluded), QR payload `BASNETMAP1|session=…|health=…|sha256=…|file=…`.
-  Report types, include toggles, completeness meter (missing signature warns,
-  export still possible), auto filename from session/area/engineer/health/
-  type/number with device-local datetime; timezone + UTC offset printed.
-- **Bundle**: same base name `.pdf/.basnet/.pcapng/.csv` filed under
-  `Documents/BAS NetMap/Evidence/YYYY/MM/Site/` plus one `.zip`.
-- **Notes/photos**: tagged device notes with before/after photo attach;
-  originals stored in `.basnet`, thumbnails embedded in PDF.
-- Dependencies (latest stable checked 2026-12-25): rusqlite 0.44 (bundled
-  SQLite), sha2 0.11, qrcode 0.15, zip 9.10, base64 0.23. PDF is written by
-  a small vector writer in `evidence.rs` (printpdf-equivalent for this fixed
-  layout; uncompressed streams keep evidence text inspectable).
-
-## Install (v0.1.0)
-
-Installers are produced by the release workflow (tag `v*` → draft GitHub
-release): Windows NSIS `.exe` (current-user, no admin) + MSI, macOS `.dmg`,
-Linux AppImage + `.deb`. Bundle targets/category/`.basnet` file association
-are configured in `src-tauri/tauri.conf.json`; release profile is thin-LTO +
-stripped. Builds are currently **unsigned / not notarized**, so the OS
-warns on first open (see below) until signing certificates are added.
-The release workflow file itself must be pasted into
-`.github/workflows/release.yml` by the repo owner (the Muse GitHub
-integration cannot push workflow files).
-
-### First open (unsigned builds)
-
-- **macOS Gatekeeper**: double-clicking shows *“BAS NetMap.app” cannot be
-  opened because it is from an unidentified developer* — expected while
-  the app has no Apple Developer ID signature/notarization; it does not
-  mean the build is broken. Click **OK**, then in Applications
-  **right-click BAS NetMap.app → Open → Open**. Needed once per new
-  version. If that option does not appear: **System Settings → Privacy &
-  Security → Open Anyway**. Permanent fix: Apple Developer ID signing +
-  notarization.
-- **Windows SmartScreen**: choose **More info → Run anyway** on first run,
-  for the same reason (no code-signing certificate yet).
-
-## Slice 6 usage
-
-- **Section 1 → Passive capture driver**: detected/missing status, official
-  download guide, permission + SPAN notes, re-check button.
-- **Section 3 → Import .pcap/.pcapng**: pick a Wireshark/tcpdump capture
-  (≤64 MB, first 5,000 frames kept); decoded frames join the unified
-  timeline with source `import`, can be bookmarked as PDF evidence and are
-  saved into the `.basnet` session. Clear-import button removes them.
-- **Hardware testing**: follow `docs/HARDWARE-TEST.md` (bench → site,
-  safety rules, expected results, record template). Until that passes on
-  real controllers/meters/switches/adapters, protocol support is
-  simulator-verified only — not claimed hardware-tested.
+To be decided by the repository owner. No license is granted yet.
