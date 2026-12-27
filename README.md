@@ -195,11 +195,24 @@ Installers are produced by the release workflow (tag `v*` → draft GitHub
 release): Windows NSIS `.exe` (current-user, no admin) + MSI, macOS `.dmg`,
 Linux AppImage + `.deb`. Bundle targets/category/`.basnet` file association
 are configured in `src-tauri/tauri.conf.json`; release profile is thin-LTO +
-stripped. Builds are **unsigned** in v0.1.0: Windows SmartScreen and macOS
-Gatekeeper (right-click → Open) will warn until signing certificates are
-added. The release workflow file itself must be pasted into
+stripped. Builds are currently **unsigned / not notarized**, so the OS
+warns on first open (see below) until signing certificates are added.
+The release workflow file itself must be pasted into
 `.github/workflows/release.yml` by the repo owner (the Muse GitHub
 integration cannot push workflow files).
+
+### First open (unsigned builds)
+
+- **macOS Gatekeeper**: double-clicking shows *“BAS NetMap.app” cannot be
+  opened because it is from an unidentified developer* — expected while
+  the app has no Apple Developer ID signature/notarization; it does not
+  mean the build is broken. Click **OK**, then in Applications
+  **right-click BAS NetMap.app → Open → Open**. Needed once per new
+  version. If that option does not appear: **System Settings → Privacy &
+  Security → Open Anyway**. Permanent fix: Apple Developer ID signing +
+  notarization.
+- **Windows SmartScreen**: choose **More info → Run anyway** on first run,
+  for the same reason (no code-signing certificate yet).
 
 ## Slice 6 usage
 
