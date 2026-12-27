@@ -96,8 +96,7 @@ persistent header showing the session and your device-local clock:
 | --- | --- |
 | ![Capture Frames and Troubleshooter Advisor — sample session "Tony Stark Labs"](docs/screenshots/capture-advisor.png) | ![PDF Evidence and Sessions — sample session "Tony Stark Labs"](docs/screenshots/pdf-evidence.png) |
 
-*Sample session “Tony Stark Labs · Control Room” shown above. The
-shipped app starts blank — no sample data, no simulator.*
+*Sample session “Tony Stark Labs · Control Room” shown above.*
 
 ## Download
 
