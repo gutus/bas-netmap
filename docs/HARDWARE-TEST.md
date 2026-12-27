@@ -30,8 +30,13 @@ Test on each OS you will deploy: Windows, macOS, Linux.
 
 - [ ] Installer installs cleanly:
       Windows NSIS `.exe` (current-user, no admin) and MSI;
-      macOS `.dmg` (unsigned in v0.1.0 — right-click → Open the first
-      time; record the Gatekeeper prompt wording);
+      macOS `.dmg` (currently unsigned / not notarized — Gatekeeper
+      shows *“BAS NetMap.app” cannot be opened because it is from an
+      unidentified developer*; click **OK**, then right-click
+      **BAS NetMap.app → Open → Open**, once per new version; fallback
+      **System Settings → Privacy & Security → Open Anyway**. Permanent
+      fix is Apple Developer ID signing + notarization. Windows
+      equivalent: SmartScreen **More info → Run anyway**);
       Linux AppImage (chmod +x) and `.deb`.
 - [ ] App opens, header clock shows **device-local** date/time +
       timezone + UTC offset, fixed top-right; elapsed timer runs.
